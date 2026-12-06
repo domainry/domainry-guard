@@ -1,0 +1,23 @@
+FROM rust:1.91-alpine AS build
+RUN apk add --no-cache musl-dev
+WORKDIR /src/domainry-guard
+COPY domainry-guard/Cargo.toml domainry-guard/Cargo.lock ./
+COPY domainry-guard/crates ./crates
+COPY domainry-guard/rust ./rust
+RUN cargo build --locked --release --package domainry-guard
+
+FROM alpine:3.22
+RUN apk add --no-cache ca-certificates \
+    && addgroup -g 10001 domainry \
+    && adduser -D -H -u 10001 -G domainry domainry \
+    && mkdir -p /var/lib/domainry-guard \
+    && chown -R 10001:10001 /var/lib/domainry-guard
+COPY --from=build /src/domainry-guard/target/release/domainry-guard /usr/local/bin/domainry-guard
+ENV DOMAINRY_GUARD_LISTEN_HOST=0.0.0.0 \
+    DOMAINRY_GUARD_DATA_DIR=/var/lib/domainry-guard \
+    DOMAINRY_GUARD_CALLERS_FILE=/run/config/domainry-guard-callers.json \
+    DOMAINRY_GUARD_SIGNING_KEY_FILE=/var/lib/domainry-guard/admission-signing.key
+EXPOSE 31930
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/domainry-guard"]
+HEALTHCHECK --interval=10s --timeout=2s --retries=6 CMD wget -q -O /dev/null http://127.0.0.1:31930/ready || exit 1

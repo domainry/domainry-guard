@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domainry.dev/contracts/guard/conversation-message-admission-v1.schema.json",
+  "title": "Domainry Guard Conversation Message Admission v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "idempotency_key",
+    "tenant_id",
+    "user_id",
+    "role_key",
+    "source",
+    "session_id",
+    "conversation_revision",
+    "message_id",
+    "content"
+  ],
+  "properties": {
+    "contract_version": { "const": "conversation-message-admission-v1" },
+    "idempotency_key": { "$ref": "#/$defs/identity" },
+    "tenant_id": { "$ref": "#/$defs/identity" },
+    "organization_id": { "$ref": "#/$defs/identity" },
+    "user_id": { "$ref": "#/$defs/identity" },
+    "role_key": { "$ref": "#/$defs/identity" },
+    "device_id": { "type": "string", "maxLength": 200 },
+    "source": {
+      "enum": ["desktop", "web", "mobile", "agent", "automation", "integration", "api"]
+    },
+    "session_id": { "$ref": "#/$defs/identity" },
+    "conversation_revision": { "$ref": "#/$defs/identity" },
+    "message_id": { "$ref": "#/$defs/identity" },
+    "content": { "type": "string", "minLength": 1, "maxLength": 1048576 },
+    "attachments": {
+      "type": "array",
+      "maxItems": 16,
+      "items": { "$ref": "#/$defs/attachment" }
+    },
+    "capabilities": {
+      "type": "array",
+      "maxItems": 128,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+    },
+    "recent_messages": {
+      "type": "array",
+      "maxItems": 10,
+      "items": { "$ref": "#/$defs/recentMessage" }
+    }
+  },
+  "$defs": {
+    "identity": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "^[^\\r\\n\\u0000]+$"
+    },
+    "attachment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "media_type"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identity" },
+        "media_type": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "text": { "type": "string", "maxLength": 262144 }
+      },
+      "anyOf": [
+        { "required": ["sha256"] },
+        { "required": ["text"] }
+      ]
+    },
+    "recentMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["message_id", "content"],
+      "properties": {
+        "message_id": { "$ref": "#/$defs/identity" },
+        "content": { "type": "string", "maxLength": 1048576 }
+      }
+    }
+  }
+}

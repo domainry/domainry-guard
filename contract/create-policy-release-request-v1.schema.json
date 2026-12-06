@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domainry.dev/contracts/guard/create-policy-release-request-v1.schema.json",
+  "title": "Domainry Guard Create Policy Release Request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["policy_id", "tenant_id", "priority", "dispositions", "actor_id"],
+  "properties": {
+    "policy_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "tenant_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "organization_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "role_key": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "source": { "enum": ["desktop", "web", "mobile", "agent", "automation", "integration", "api"] },
+    "priority": { "type": "integer", "minimum": -1000, "maximum": 1000 },
+    "dispositions": { "$ref": "conversation-message-policy-release-v1.schema.json#/$defs/dispositions" },
+    "actor_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" }
+  }
+}

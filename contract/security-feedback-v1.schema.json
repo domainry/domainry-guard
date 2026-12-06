@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domainry.dev/contracts/guard/security-feedback-v1.schema.json",
+  "title": "Domainry Guard Security Feedback v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract_version", "feedback_id", "decision_id", "kind", "actor_id", "created_at"],
+  "properties": {
+    "contract_version": { "const": "conversation-message-security-review-v1" },
+    "feedback_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "decision_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "kind": { "enum": ["false_positive", "false_negative", "confirmed_threat"] },
+    "actor_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "created_at": { "type": "integer", "minimum": 0 }
+  }
+}

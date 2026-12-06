@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domainry.dev/contracts/guard/admission-consumption-v1.schema.json",
+  "title": "Domainry Guard Admission Consumption v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["decision_id", "nonce", "consumption_id", "consumed_at"],
+  "properties": {
+    "decision_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "nonce": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "consumption_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "consumed_at": { "type": "integer", "minimum": 0 }
+  }
+}

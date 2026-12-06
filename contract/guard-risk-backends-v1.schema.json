@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domainry.dev/contracts/guard/guard-risk-backends-v1.schema.json",
+  "title": "Domainry Guard Risk Backends v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract_version"],
+  "properties": {
+    "contract_version": { "const": "guard-risk-backends-v1" },
+    "classifier": { "$ref": "#/$defs/classifier" },
+    "safety_model": { "$ref": "#/$defs/risk_signal_backend" }
+  },
+  "$defs": {
+    "classifier": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["release_id", "endpoint", "timeout_ms", "required"],
+      "properties": {
+        "release_id": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "endpoint": { "type": "string", "format": "uri" },
+        "token_file": { "type": "string", "minLength": 1 },
+        "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 4000 },
+        "required": { "const": true }
+      }
+    },
+    "risk_signal_backend": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["release_id", "endpoint", "token_file", "timeout_ms", "required"],
+      "properties": {
+        "release_id": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "endpoint": { "type": "string", "format": "uri" },
+        "token_file": { "type": "string", "minLength": 1 },
+        "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 4000 },
+        "required": { "type": "boolean" }
+      }
+    }
+  }
+}

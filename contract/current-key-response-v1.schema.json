@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domainry.dev/contracts/guard/current-key-response-v1.schema.json",
+  "title": "Domainry Guard Current Admission Key Response v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["algorithm", "key_id", "public_key"],
+  "properties": {
+    "algorithm": { "const": "Ed25519" },
+    "key_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "public_key": { "type": "string", "minLength": 43, "maxLength": 43 }
+  }
+}

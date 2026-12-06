@@ -1,0 +1,31 @@
+[workspace]
+members = [
+  "crates/domainry-guard",
+  "rust/domainry-guard-sdk",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/domainry/domainry-guard"
+rust-version = "1.91"
+
+[workspace.dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["json", "tokio"] }
+base64 = "0.23"
+ed25519-dalek = "3"
+getrandom = "0.3"
+hex = "0.4.3"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+url = "2"
+

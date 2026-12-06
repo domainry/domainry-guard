@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domainry.dev/contracts/guard/conversation-message-risk-signal-request-v1.schema.json",
+  "title": "Domainry Guard Risk Signal Request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version", "release_id", "source", "content", "message_digest",
+    "attachment_digest", "context_digest"
+  ],
+  "properties": {
+    "contract_version": { "const": "conversation-message-risk-signal-v1" },
+    "release_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "source": { "enum": ["desktop", "web", "mobile", "agent", "automation", "integration", "api"] },
+    "content": { "type": "string", "minLength": 1, "maxLength": 1048576 },
+    "attachments": {
+      "type": "array",
+      "maxItems": 16,
+      "items": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/attachment" }
+    },
+    "capabilities": {
+      "type": "array",
+      "maxItems": 128,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+    },
+    "recent_messages": {
+      "type": "array",
+      "maxItems": 10,
+      "items": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/recentMessage" }
+    },
+    "message_digest": { "$ref": "evaluate-conversation-message-response-v1.schema.json#/$defs/digest" },
+    "attachment_digest": { "$ref": "evaluate-conversation-message-response-v1.schema.json#/$defs/digest" },
+    "context_digest": { "$ref": "evaluate-conversation-message-response-v1.schema.json#/$defs/digest" }
+  }
+}

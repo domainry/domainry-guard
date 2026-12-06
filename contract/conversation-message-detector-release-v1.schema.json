@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domainry.dev/contracts/guard/conversation-message-detector-release-v1.schema.json",
+  "title": "Domainry Guard Conversation Message Detector Release v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["definition", "key_id", "signature", "active", "rollout_percentage"],
+  "properties": {
+    "definition": { "$ref": "#/$defs/definition" },
+    "key_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "signature": { "type": "string", "minLength": 86, "maxLength": 86 },
+    "active": { "type": "boolean" },
+    "rollout_percentage": { "type": "integer", "minimum": 0, "maximum": 100 },
+    "activated_at": { "type": "integer", "minimum": 0 }
+  },
+  "$defs": {
+    "definition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contract_version", "release_id", "detector_id", "tenant_id", "priority",
+        "aggregation", "thresholds", "rules", "created_at"
+      ],
+      "properties": {
+        "contract_version": { "const": "conversation-message-detector-release-v1" },
+        "release_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+        "detector_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+        "tenant_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+        "organization_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+        "role_key": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+        "source": { "enum": ["desktop", "web", "mobile", "agent", "automation", "integration", "api"] },
+        "priority": { "type": "integer", "minimum": -1000, "maximum": 1000 },
+        "aggregation": { "enum": ["max", "sum"] },
+        "thresholds": { "$ref": "#/$defs/thresholds" },
+        "rules": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "items": { "$ref": "#/$defs/rule" }
+        },
+        "created_at": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "thresholds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["medium", "high", "critical"],
+      "properties": {
+        "medium": { "type": "integer", "minimum": 1, "maximum": 9998 },
+        "high": { "type": "integer", "minimum": 2, "maximum": 9999 },
+        "critical": { "type": "integer", "minimum": 3, "maximum": 10000 }
+      }
+    },
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rule_id", "name", "category", "mode", "priority", "risk_score",
+        "sample_percentage", "condition"
+      ],
+      "properties": {
+        "rule_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+        "name": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+        "category": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+        "mode": { "enum": ["enforce", "shadow", "disabled"] },
+        "priority": { "type": "integer", "minimum": -100000, "maximum": 100000 },
+        "risk_score": { "type": "integer", "minimum": 1, "maximum": 10000 },
+        "sample_percentage": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "starts_at": { "type": "integer", "minimum": 0 },
+        "ends_at": { "type": "integer", "minimum": 0 },
+        "condition": { "$ref": "#/$defs/condition" }
+      }
+    },
+    "condition": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "field": {
+          "enum": [
+            "conversation.expanded", "conversation.raw", "message.expanded", "message.raw",
+            "tenant_id", "organization_id", "user_id", "role_key", "device_id", "source",
+            "session_id", "conversation_revision", "message_id", "recent_message_count",
+            "attachment_count", "capability_count", "automated_source"
+          ]
+        },
+        "operator": {
+          "enum": [
+            "eq", "==", "ne", "!=", "gt", ">", "gte", ">=", "lt", "<", "lte", "<=",
+            "in", "not_in", "contains", "not_contains", "regex", "matches", "prefix",
+            "starts_with", "suffix", "ends_with", "exists", "is_empty"
+          ]
+        },
+        "value": {
+          "oneOf": [
+            { "type": ["string", "number", "integer", "boolean", "null"] },
+            {
+              "type": "array",
+              "maxItems": 256,
+              "items": { "type": ["string", "number", "integer", "boolean", "null"] }
+            }
+          ]
+        },
+        "logic": { "enum": ["and", "or", "not"] },
+        "conditions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": { "$ref": "#/$defs/condition" }
+        }
+      },
+      "oneOf": [
+        { "required": ["field", "operator"] },
+        { "required": ["logic", "conditions"] }
+      ]
+    }
+  }
+}

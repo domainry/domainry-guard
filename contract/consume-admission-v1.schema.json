@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domainry.dev/contracts/guard/consume-admission-v1.schema.json",
+  "title": "Domainry Guard Consume Admission Request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["admission_token", "consumption_id"],
+  "properties": {
+    "admission_token": { "type": "string", "minLength": 1, "maxLength": 16384 },
+    "consumption_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" }
+  }
+}

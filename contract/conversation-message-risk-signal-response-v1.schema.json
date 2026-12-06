@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domainry.dev/contracts/guard/conversation-message-risk-signal-response-v1.schema.json",
+  "title": "Domainry Guard Risk Signal Response v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract_version", "release_id", "risk_score"],
+  "properties": {
+    "contract_version": { "const": "conversation-message-risk-signal-v1" },
+    "release_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "risk_score": { "type": "integer", "minimum": 0, "maximum": 10000 },
+    "reason_codes": {
+      "type": "array",
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1, "maxLength": 160 }
+    }
+  }
+}

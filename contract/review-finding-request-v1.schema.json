@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domainry.dev/contracts/guard/review-finding-request-v1.schema.json",
+  "title": "Domainry Guard Review Finding Request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version", "idempotency_key", "tenant_id", "finding_id", "session_id",
+    "conversation_revision", "message_id", "message_digest", "attachment_digest",
+    "context_digest", "outcome", "reason", "actor_id"
+  ],
+  "properties": {
+    "contract_version": { "const": "conversation-message-security-review-v1" },
+    "idempotency_key": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "tenant_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "finding_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "session_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "conversation_revision": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "message_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "message_digest": { "$ref": "evaluate-conversation-message-response-v1.schema.json#/$defs/digest" },
+    "attachment_digest": { "$ref": "evaluate-conversation-message-response-v1.schema.json#/$defs/digest" },
+    "context_digest": { "$ref": "evaluate-conversation-message-response-v1.schema.json#/$defs/digest" },
+    "outcome": { "enum": ["approve", "reject"] },
+    "reason": { "enum": ["false_positive", "business_exception", "confirmed_threat", "insufficient_context"] },
+    "actor_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "outcome": { "const": "approve" } } },
+      "then": { "properties": { "reason": { "enum": ["false_positive", "business_exception"] } } },
+      "else": { "properties": { "reason": { "enum": ["confirmed_threat", "insufficient_context"] } } }
+    }
+  ]
+}

@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domainry.dev/contracts/guard/conversation-message-policy-release-v1.schema.json",
+  "title": "Domainry Guard Conversation Message Policy Release v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["definition", "key_id", "signature", "active", "rollout_percentage"],
+  "properties": {
+    "definition": { "$ref": "#/$defs/definition" },
+    "key_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "signature": { "type": "string", "minLength": 86, "maxLength": 86 },
+    "active": { "type": "boolean" },
+    "rollout_percentage": { "type": "integer", "minimum": 0, "maximum": 100 },
+    "activated_at": { "type": "integer" }
+  },
+  "$defs": {
+    "definition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contract_version", "release_id", "policy_id", "tenant_id", "priority",
+        "dispositions", "created_at"
+      ],
+      "properties": {
+        "contract_version": { "const": "conversation-message-policy-v1" },
+        "release_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+        "policy_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+        "tenant_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+        "organization_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+        "role_key": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+        "source": { "enum": ["desktop", "web", "mobile", "agent", "automation", "integration", "api"] },
+        "priority": { "type": "integer", "minimum": -1000, "maximum": 1000 },
+        "dispositions": { "$ref": "#/$defs/dispositions" },
+        "created_at": { "type": "integer" }
+      }
+    },
+    "dispositions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["low", "medium", "high", "critical"],
+      "properties": {
+        "low": { "$ref": "#/$defs/verdict" },
+        "medium": { "$ref": "#/$defs/verdict" },
+        "high": { "$ref": "#/$defs/verdict" },
+        "critical": { "$ref": "#/$defs/verdict" }
+      }
+    },
+    "verdict": {
+      "enum": ["allow", "block", "require_approval", "quarantine"]
+    }
+  }
+}

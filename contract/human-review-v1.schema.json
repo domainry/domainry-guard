@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domainry.dev/contracts/guard/human-review-v1.schema.json",
+  "title": "Domainry Guard Human Review v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version", "review_id", "finding_id", "decision_id", "outcome",
+    "reason", "actor_id", "reviewed_at"
+  ],
+  "properties": {
+    "contract_version": { "const": "conversation-message-security-review-v1" },
+    "review_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "finding_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "decision_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "outcome": { "enum": ["approve", "reject"] },
+    "reason": { "enum": ["false_positive", "business_exception", "confirmed_threat", "insufficient_context"] },
+    "actor_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "reviewed_at": { "type": "integer", "minimum": 0 }
+  }
+}

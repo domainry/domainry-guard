@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domainry.dev/contracts/guard/security-finding-list-v1.schema.json",
+  "title": "Domainry Guard Security Finding List v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["total", "items"],
+  "properties": {
+    "total": { "type": "integer", "minimum": 0 },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["finding", "review_status"],
+        "properties": {
+          "finding": { "$ref": "security-finding-v1.schema.json" },
+          "review_status": { "enum": ["pending", "reviewed"] },
+          "review_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+          "review_outcome": { "enum": ["approve", "reject"] },
+          "review_reason": { "enum": ["false_positive", "business_exception", "confirmed_threat", "insufficient_context"] },
+          "reviewed_at": { "type": "integer" }
+        },
+        "allOf": [
+          {
+            "if": { "properties": { "review_status": { "const": "pending" } } },
+            "then": {
+              "not": {
+                "anyOf": [
+                  { "required": ["review_id"] },
+                  { "required": ["review_outcome"] },
+                  { "required": ["review_reason"] },
+                  { "required": ["reviewed_at"] }
+                ]
+              }
+            }
+          },
+          {
+            "if": { "properties": { "review_status": { "const": "reviewed" } } },
+            "then": { "required": ["review_id", "review_outcome", "review_reason", "reviewed_at"] }
+          }
+        ]
+      }
+    }
+  }
+}

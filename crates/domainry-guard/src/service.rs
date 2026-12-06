@@ -1,0 +1,1313 @@
+use crate::{
+    detector,
+    error::{AppError, AppResult},
+    risk_backend::RiskBackends,
+    signer::Signer,
+    store::{ConsumptionStatus, FindingList, FindingStatus, Store, StoredDecision, StoredRelease},
+};
+use domainry_guard_sdk::{
+    ActivatePolicyReleaseRequest, AdmissionClaims, AdmissionConsumption, AdmissionKind,
+    CONTRACT_VERSION, ConsumeAdmissionRequest, ConversationMessageDecision,
+    CreateDetectorReleaseRequest, CreatePolicyReleaseRequest, CreateSecurityFeedbackRequest,
+    CurrentKeyResponse, DETECTOR_CONTRACT_VERSION, DeactivatePolicyReleaseRequest,
+    DetectorCondition, DetectorRelease, DetectorReleaseDefinition, DetectorReleaseList,
+    DetectorRuleDefinition, DetectorRuleMode, DispositionAction,
+    EvaluateConversationMessageRequest, EvaluateConversationMessageResponse, FeedbackKind,
+    HumanReview, MessageSource, POLICY_CONTRACT_VERSION, PolicyRelease, PolicyReleaseDefinition,
+    PolicyReleaseList, REVIEW_CONTRACT_VERSION, ReviewFindingRequest, ReviewOutcome, ReviewReason,
+    RiskAggregation, RiskDispositions, RiskLevel, SecurityFeedback, SecurityFinding, Verdict,
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const DEFAULT_POLICY_REVISION: &str = "conversation-message-default-v1";
+
+pub struct Service {
+    store: Store,
+    signer: Signer,
+    risk_backends: RiskBackends,
+    decisions_total: AtomicU64,
+    errors_total: AtomicU64,
+    backend_warnings_total: AtomicU64,
+}
+
+impl Service {
+    pub fn new(store: Store, signer: Signer, risk_backends: RiskBackends) -> Self {
+        Self {
+            store,
+            signer,
+            risk_backends,
+            decisions_total: AtomicU64::new(0),
+            errors_total: AtomicU64::new(0),
+            backend_warnings_total: AtomicU64::new(0),
+        }
+    }
+
+    pub fn ready(&self) -> AppResult<()> {
+        self.store.ready().map_err(AppError::internal)
+    }
+
+    pub fn current_key(&self) -> CurrentKeyResponse {
+        self.signer.current_key()
+    }
+
+    pub fn admission_key(&self, key_id: &str) -> Option<CurrentKeyResponse> {
+        self.signer.key(key_id)
+    }
+
+    pub async fn evaluate(
+        &self,
+        input: EvaluateConversationMessageRequest,
+    ) -> AppResult<EvaluateConversationMessageResponse> {
+        let input = normalize_request(input)?;
+        let request_fingerprint = fingerprint(&input).map_err(AppError::internal)?;
+        let message_fingerprint = message_fingerprint(&input).map_err(AppError::internal)?;
+        if let Some(stored) = self
+            .store
+            .find_decision(&input.tenant_id, &input.idempotency_key)
+            .map_err(AppError::internal)?
+        {
+            if stored.request_fingerprint != request_fingerprint {
+                return Err(AppError::conflict(
+                    "guard.idempotency_conflict",
+                    "idempotency key was already used with different message facts",
+                ));
+            }
+            return self.replay(&input, stored);
+        }
+        if let Some(stored) = self
+            .store
+            .find_message_decision(&input.tenant_id, &input.session_id, &input.message_id)
+            .map_err(AppError::internal)?
+        {
+            if stored.message_fingerprint != message_fingerprint {
+                return Err(AppError::conflict(
+                    "guard.message_conflict",
+                    "message_id was already used with different message facts",
+                ));
+            }
+            return self.replay(&input, stored);
+        }
+        let now = now_millis();
+        let detector_release = self.resolve_detector_release(&input)?;
+        let mut result = detector::evaluate(&input, &detector_release, now);
+        let backend_outcome = self.risk_backends.evaluate(&input).await.map_err(|error| {
+            self.errors_total.fetch_add(1, Ordering::Relaxed);
+            AppError::unavailable(
+                "guard.risk_backend_unavailable",
+                format!("A required Guard risk backend is unavailable: {error}"),
+            )
+        })?;
+        self.backend_warnings_total
+            .fetch_add(backend_outcome.warnings.len() as u64, Ordering::Relaxed);
+        let mut reasons = result.reason_codes.into_iter().collect::<BTreeSet<_>>();
+        let mut score = result.risk_score;
+        for signal in backend_outcome.signals {
+            score = score.max(signal.risk_score);
+            reasons.extend(signal.reason_codes);
+        }
+        reasons.extend(backend_outcome.warnings);
+        result.risk_score = score;
+        result.risk_level = detector::risk_level(score, &detector_release.thresholds);
+        result.verdict = detector::default_verdict(result.risk_level);
+        result.reason_codes = reasons.into_iter().collect();
+        let policy = self.resolve_policy(&input)?;
+        let verdict = verdict_for_risk(&policy.dispositions, result.risk_level);
+        if verdict != result.verdict {
+            result
+                .reason_codes
+                .push("policy_disposition_override".to_owned());
+            result.reason_codes.sort();
+            result.reason_codes.dedup();
+        }
+        let decision_id = new_id("decision").map_err(AppError::internal)?;
+        let message_digest = input.message_digest();
+        let attachment_digest = input.attachment_digest();
+        let context_digest = input.context_digest();
+        let detector_identity = fused_detector_release(
+            &detector_release.release_id,
+            &self.risk_backends.release_identities(),
+        );
+        let mut response = EvaluateConversationMessageResponse {
+            contract_version: CONTRACT_VERSION.to_owned(),
+            decision_id: decision_id.clone(),
+            finding_id: String::new(),
+            verdict,
+            risk_level: result.risk_level,
+            reason_codes: result.reason_codes,
+            allowed_actions: verdict.allowed_actions(),
+            message_digest,
+            attachment_digest,
+            context_digest,
+            policy_revision: policy.revision,
+            detector_release: detector_identity,
+            admission_token: String::new(),
+            decided_at: now,
+            expires_at: 0,
+        };
+        let mut nonce = String::new();
+        if verdict.admitted() {
+            nonce = new_id("nonce").map_err(AppError::internal)?;
+            response.expires_at = self.signer.expires_at(now);
+            response.admission_token = self
+                .signer
+                .sign_admission(&admission_claims(
+                    &input,
+                    &response,
+                    AdmissionKind::Automatic,
+                    String::new(),
+                    nonce.clone(),
+                    now,
+                ))
+                .map_err(AppError::internal)?;
+        } else {
+            response.finding_id = new_id("finding").map_err(AppError::internal)?;
+        }
+        let evidence = evidence(&input, &response);
+        let stored = StoredDecision {
+            tenant_id: input.tenant_id.clone(),
+            idempotency_key: input.idempotency_key.clone(),
+            request_fingerprint,
+            message_fingerprint,
+            response_json: serde_json::to_vec(&response).map_err(AppError::internal)?,
+            evidence,
+            active_nonce: nonce,
+            expires_at: response.expires_at,
+        };
+        if let Err(error) = self.store.save_decision(&stored) {
+            if let Some(existing) = self
+                .store
+                .find_decision(&input.tenant_id, &input.idempotency_key)
+                .map_err(AppError::internal)?
+            {
+                if existing.request_fingerprint == stored.request_fingerprint {
+                    return self.replay(&input, existing);
+                }
+            }
+            return Err(AppError::internal(error));
+        }
+        self.decisions_total.fetch_add(1, Ordering::Relaxed);
+        Ok(response)
+    }
+
+    fn replay(
+        &self,
+        input: &EvaluateConversationMessageRequest,
+        stored: StoredDecision,
+    ) -> AppResult<EvaluateConversationMessageResponse> {
+        let mut response: EvaluateConversationMessageResponse =
+            serde_json::from_slice(&stored.response_json).map_err(AppError::internal)?;
+        let approved_review = if response.finding_id.is_empty() {
+            None
+        } else {
+            self.store
+                .review_by_finding(&response.finding_id)
+                .map_err(AppError::internal)?
+                .filter(|review| review.response.outcome == ReviewOutcome::Approve)
+        };
+        if !response.verdict.admitted() {
+            let Some(review) = approved_review.as_ref() else {
+                return Ok(response);
+            };
+            response.verdict = Verdict::Allow;
+            response.allowed_actions = response.verdict.allowed_actions();
+            response
+                .reason_codes
+                .push("human_review_approved".to_owned());
+            response.reason_codes.sort();
+            response.reason_codes.dedup();
+            response.admission_token.clear();
+            response.expires_at = 0;
+            if review.response.finding_id != response.finding_id {
+                return Err(AppError::internal("review finding identity mismatch"));
+            }
+        }
+        let now = now_millis();
+        if response.expires_at > now.saturating_add(30_000) {
+            return Ok(response);
+        }
+        let nonce = new_id("nonce").map_err(AppError::internal)?;
+        response.expires_at = self.signer.expires_at(now);
+        let (kind, review_id) = approved_review
+            .map(|review| (AdmissionKind::HumanReview, review.response.review_id))
+            .unwrap_or((AdmissionKind::Automatic, String::new()));
+        response.admission_token = self
+            .signer
+            .sign_admission(&admission_claims(
+                input,
+                &response,
+                kind,
+                review_id,
+                nonce.clone(),
+                now,
+            ))
+            .map_err(AppError::internal)?;
+        let mut evidence = stored.evidence.clone();
+        evidence.admission_token_digest = digest(&response.admission_token);
+        evidence.expires_at = response.expires_at;
+        let response_json = serde_json::to_vec(&response).map_err(AppError::internal)?;
+        let updated = self
+            .store
+            .replace_decision_response(
+                &stored,
+                &response_json,
+                &evidence,
+                &nonce,
+                now,
+                response.expires_at,
+            )
+            .map_err(AppError::internal)?;
+        if updated {
+            return Ok(response);
+        }
+        let latest = self
+            .store
+            .find_decision(&stored.tenant_id, &stored.idempotency_key)
+            .map_err(AppError::internal)?
+            .ok_or_else(|| AppError::internal("stored Guard decision disappeared"))?;
+        serde_json::from_slice(&latest.response_json).map_err(AppError::internal)
+    }
+
+    pub fn consume_admission(
+        &self,
+        input: ConsumeAdmissionRequest,
+    ) -> AppResult<AdmissionConsumption> {
+        let consumption_id = input.consumption_id.trim();
+        if !valid_identifier(consumption_id, 200) || input.admission_token.trim().is_empty() {
+            return Err(AppError::unauthorized(
+                "guard.admission_invalid",
+                "Admission request is invalid",
+            ));
+        }
+        let now = now_millis();
+        let claims = self
+            .signer
+            .verify_admission(input.admission_token.trim(), now)
+            .map_err(|_| {
+                AppError::unauthorized("guard.admission_invalid", "Admission token is invalid")
+            })?;
+        let (status, effective_consumed_at) = self
+            .store
+            .consume_admission(
+                &claims.nonce,
+                &claims.decision_id,
+                consumption_id,
+                claims.expires_at,
+                now,
+            )
+            .map_err(AppError::internal)?;
+        match status {
+            ConsumptionStatus::Consumed => Ok(AdmissionConsumption {
+                decision_id: claims.decision_id,
+                nonce: claims.nonce,
+                consumption_id: consumption_id.to_owned(),
+                consumed_at: effective_consumed_at,
+            }),
+            ConsumptionStatus::AlreadyUsed => Err(AppError::conflict(
+                "guard.admission_already_used",
+                "Admission token was already consumed by another transaction",
+            )),
+            ConsumptionStatus::Revoked => Err(AppError::conflict(
+                "guard.admission_revoked",
+                "Admission token was revoked",
+            )),
+            ConsumptionStatus::Expired | ConsumptionStatus::NotFound => {
+                Err(AppError::unauthorized(
+                    "guard.admission_invalid",
+                    "Admission token is invalid or expired",
+                ))
+            }
+        }
+    }
+
+    pub fn decision(&self, decision_id: &str) -> AppResult<Option<ConversationMessageDecision>> {
+        if !valid_identifier(decision_id.trim(), 200) {
+            return Err(AppError::bad_request("decision_id is invalid"));
+        }
+        self.store
+            .decision(decision_id.trim())
+            .map_err(AppError::internal)
+    }
+
+    pub fn finding(&self, finding_id: &str) -> AppResult<Option<SecurityFinding>> {
+        if !valid_identifier(finding_id.trim(), 200) {
+            return Err(AppError::bad_request("finding_id is invalid"));
+        }
+        self.store
+            .finding(finding_id.trim())
+            .map_err(AppError::internal)
+    }
+
+    pub fn list_findings(
+        &self,
+        tenant_id: &str,
+        status: &str,
+        limit: usize,
+    ) -> AppResult<FindingList> {
+        let tenant_id = tenant_id.trim();
+        if !valid_identifier(tenant_id, 200) || !(1..=100).contains(&limit) {
+            return Err(AppError::bad_request("finding query is invalid"));
+        }
+        let status = match status.trim() {
+            "" | "pending" => FindingStatus::Pending,
+            "reviewed" => FindingStatus::Reviewed,
+            "all" => FindingStatus::All,
+            _ => return Err(AppError::bad_request("finding status is invalid")),
+        };
+        self.store
+            .list_findings(tenant_id, status, limit)
+            .map_err(AppError::internal)
+    }
+
+    pub fn review_finding(&self, input: ReviewFindingRequest) -> AppResult<HumanReview> {
+        validate_review(&input)?;
+        let fingerprint = fingerprint(&input).map_err(AppError::internal)?;
+        if let Some(stored) = self
+            .store
+            .review_by_idempotency(&input.tenant_id, &input.idempotency_key)
+            .map_err(AppError::internal)?
+        {
+            if stored.fingerprint != fingerprint {
+                return Err(AppError::conflict(
+                    "guard.review_conflict",
+                    "review idempotency key was reused with different facts",
+                ));
+            }
+            return Ok(stored.response);
+        }
+        if self
+            .store
+            .review_by_finding(&input.finding_id)
+            .map_err(AppError::internal)?
+            .is_some()
+        {
+            return Err(AppError::conflict(
+                "guard.review_conflict",
+                "security finding already has a final review",
+            ));
+        }
+        let finding = self
+            .store
+            .finding(&input.finding_id)
+            .map_err(AppError::internal)?
+            .ok_or_else(|| {
+                AppError::not_found("guard.finding_not_found", "Security finding was not found")
+            })?;
+        if finding.tenant_id != input.tenant_id
+            || finding.session_id != input.session_id
+            || finding.conversation_revision != input.conversation_revision
+            || finding.message_id != input.message_id
+            || finding.message_digest != input.message_digest
+            || finding.attachment_digest != input.attachment_digest
+            || finding.context_digest != input.context_digest
+        {
+            return Err(AppError::bad_request(
+                "review does not match the immutable finding facts",
+            ));
+        }
+        let review = HumanReview {
+            contract_version: REVIEW_CONTRACT_VERSION.to_owned(),
+            review_id: new_id("review").map_err(AppError::internal)?,
+            finding_id: input.finding_id.clone(),
+            decision_id: finding.decision_id,
+            outcome: input.outcome,
+            reason: input.reason,
+            actor_id: input.actor_id.clone(),
+            reviewed_at: now_millis(),
+        };
+        self.store
+            .save_review(
+                &input.tenant_id,
+                &input.idempotency_key,
+                &fingerprint,
+                &review,
+            )
+            .map_err(AppError::internal)?;
+        Ok(review)
+    }
+
+    pub fn create_feedback(
+        &self,
+        input: CreateSecurityFeedbackRequest,
+    ) -> AppResult<SecurityFeedback> {
+        validate_feedback(&input)?;
+        let fingerprint = fingerprint(&input).map_err(AppError::internal)?;
+        if let Some(stored) = self
+            .store
+            .feedback_by_idempotency(&input.tenant_id, &input.idempotency_key)
+            .map_err(AppError::internal)?
+        {
+            if stored.fingerprint != fingerprint {
+                return Err(AppError::conflict(
+                    "guard.feedback_conflict",
+                    "feedback idempotency key was reused with different facts",
+                ));
+            }
+            return Ok(stored.response);
+        }
+        let decision = self
+            .store
+            .decision(&input.decision_id)
+            .map_err(AppError::internal)?
+            .ok_or_else(|| AppError::bad_request("feedback decision was not found"))?;
+        if decision.tenant_id != input.tenant_id
+            || decision.session_id != input.session_id
+            || decision.message_id != input.message_id
+            || decision.message_digest != input.message_digest
+        {
+            return Err(AppError::bad_request(
+                "feedback does not match immutable decision facts",
+            ));
+        }
+        let feedback = SecurityFeedback {
+            contract_version: REVIEW_CONTRACT_VERSION.to_owned(),
+            feedback_id: new_id("feedback").map_err(AppError::internal)?,
+            decision_id: input.decision_id.clone(),
+            kind: input.kind,
+            actor_id: input.actor_id.clone(),
+            created_at: now_millis(),
+        };
+        self.store
+            .save_feedback(
+                &input.tenant_id,
+                &input.idempotency_key,
+                &fingerprint,
+                &feedback,
+            )
+            .map_err(AppError::internal)?;
+        Ok(feedback)
+    }
+
+    pub fn create_policy_release(
+        &self,
+        input: CreatePolicyReleaseRequest,
+    ) -> AppResult<PolicyRelease> {
+        validate_policy_request(&input)?;
+        let created_at = now_millis();
+        let definition = PolicyReleaseDefinition {
+            contract_version: POLICY_CONTRACT_VERSION.to_owned(),
+            release_id: new_id("policy_release").map_err(AppError::internal)?,
+            policy_id: input.policy_id.clone(),
+            tenant_id: input.tenant_id.clone(),
+            organization_id: input.organization_id.clone(),
+            role_key: input.role_key.clone(),
+            source: input.source,
+            priority: input.priority,
+            dispositions: input.dispositions.clone(),
+            created_at,
+        };
+        let payload = serde_json::to_vec(&definition).map_err(AppError::internal)?;
+        let (key_id, signature) = self.signer.sign_policy_release(&payload);
+        let release = PolicyRelease {
+            definition,
+            key_id,
+            signature,
+            active: false,
+            rollout_percentage: 0,
+            activated_at: 0,
+        };
+        self.store
+            .insert_release(
+                "policy_release",
+                &release.definition.release_id,
+                &release.definition.tenant_id,
+                &release,
+                &input.actor_id,
+                created_at,
+            )
+            .map_err(AppError::internal)?;
+        Ok(release)
+    }
+
+    pub fn list_policy_releases(&self, tenant_id: &str) -> AppResult<PolicyReleaseList> {
+        if !valid_identifier(tenant_id.trim(), 200) {
+            return Err(AppError::bad_request("tenant_id is invalid"));
+        }
+        let items = self
+            .store
+            .list_releases::<PolicyRelease>("policy_release", tenant_id.trim(), false)
+            .map_err(AppError::internal)?
+            .into_iter()
+            .map(apply_policy_state)
+            .collect::<Vec<_>>();
+        for release in &items {
+            self.verify_policy_release(release)?;
+        }
+        Ok(PolicyReleaseList { items })
+    }
+
+    pub fn set_policy_release_active(
+        &self,
+        release_id: &str,
+        active: bool,
+        rollout_percentage: i32,
+        actor_id: &str,
+    ) -> AppResult<Option<PolicyRelease>> {
+        validate_release_change(release_id, active, rollout_percentage, actor_id)?;
+        if active {
+            let stored = self
+                .store
+                .release::<PolicyRelease>("policy_release", release_id)
+                .map_err(AppError::internal)?;
+            if let Some(stored) = stored {
+                self.verify_policy_release(&apply_policy_state(stored))?;
+            }
+        }
+        self.store
+            .set_release_active::<PolicyRelease>(
+                "policy_release",
+                release_id,
+                active,
+                rollout_percentage,
+                actor_id,
+                now_millis(),
+            )
+            .map_err(AppError::internal)
+            .map(|value| value.map(apply_policy_state))
+    }
+
+    pub fn create_detector_release(
+        &self,
+        input: CreateDetectorReleaseRequest,
+    ) -> AppResult<DetectorRelease> {
+        validate_detector_request(&input)?;
+        let created_at = now_millis();
+        let definition = DetectorReleaseDefinition {
+            contract_version: DETECTOR_CONTRACT_VERSION.to_owned(),
+            release_id: new_id("detector_release").map_err(AppError::internal)?,
+            detector_id: input.detector_id.clone(),
+            tenant_id: input.tenant_id.clone(),
+            organization_id: input.organization_id.clone(),
+            role_key: input.role_key.clone(),
+            source: input.source,
+            priority: input.priority,
+            aggregation: input.aggregation,
+            thresholds: input.thresholds.clone(),
+            rules: input.rules.clone(),
+            created_at,
+        };
+        let payload = serde_json::to_vec(&definition).map_err(AppError::internal)?;
+        let (key_id, signature) = self.signer.sign_detector_release(&payload);
+        let release = DetectorRelease {
+            definition,
+            key_id,
+            signature,
+            active: false,
+            rollout_percentage: 0,
+            activated_at: 0,
+        };
+        self.store
+            .insert_release(
+                "detector_release",
+                &release.definition.release_id,
+                &release.definition.tenant_id,
+                &release,
+                &input.actor_id,
+                created_at,
+            )
+            .map_err(AppError::internal)?;
+        Ok(release)
+    }
+
+    pub fn list_detector_releases(&self, tenant_id: &str) -> AppResult<DetectorReleaseList> {
+        if !valid_identifier(tenant_id.trim(), 200) {
+            return Err(AppError::bad_request("tenant_id is invalid"));
+        }
+        let items = self
+            .store
+            .list_releases::<DetectorRelease>("detector_release", tenant_id.trim(), false)
+            .map_err(AppError::internal)?
+            .into_iter()
+            .map(apply_detector_state)
+            .collect::<Vec<_>>();
+        for release in &items {
+            self.verify_detector_release(release)?;
+        }
+        Ok(DetectorReleaseList { items })
+    }
+
+    pub fn set_detector_release_active(
+        &self,
+        release_id: &str,
+        active: bool,
+        rollout_percentage: i32,
+        actor_id: &str,
+    ) -> AppResult<Option<DetectorRelease>> {
+        validate_release_change(release_id, active, rollout_percentage, actor_id)?;
+        if active {
+            let stored = self
+                .store
+                .release::<DetectorRelease>("detector_release", release_id)
+                .map_err(AppError::internal)?;
+            if let Some(stored) = stored {
+                self.verify_detector_release(&apply_detector_state(stored))?;
+            }
+        }
+        self.store
+            .set_release_active::<DetectorRelease>(
+                "detector_release",
+                release_id,
+                active,
+                rollout_percentage,
+                actor_id,
+                now_millis(),
+            )
+            .map_err(AppError::internal)
+            .map(|value| value.map(apply_detector_state))
+    }
+
+    fn resolve_policy(
+        &self,
+        input: &EvaluateConversationMessageRequest,
+    ) -> AppResult<EffectivePolicy> {
+        let mut candidates = self
+            .store
+            .list_releases::<PolicyRelease>("policy_release", &input.tenant_id, true)
+            .map_err(AppError::internal)?
+            .into_iter()
+            .map(apply_policy_state)
+            .filter(|release| policy_matches(&release.definition, input))
+            .collect::<Vec<_>>();
+        for release in &candidates {
+            self.verify_policy_release(release)?;
+        }
+        candidates.sort_by(|left, right| {
+            (
+                policy_specificity(&right.definition),
+                right.definition.priority,
+                right.definition.created_at,
+                &right.definition.release_id,
+            )
+                .cmp(&(
+                    policy_specificity(&left.definition),
+                    left.definition.priority,
+                    left.definition.created_at,
+                    &left.definition.release_id,
+                ))
+        });
+        if let Some(release) = candidates.into_iter().find(|release| {
+            rollout_applies(
+                "policy",
+                &release.definition.release_id,
+                release.rollout_percentage,
+                input,
+            )
+        }) {
+            return Ok(EffectivePolicy {
+                revision: release.definition.release_id,
+                dispositions: release.definition.dispositions,
+            });
+        }
+        Ok(EffectivePolicy {
+            revision: DEFAULT_POLICY_REVISION.to_owned(),
+            dispositions: default_dispositions(),
+        })
+    }
+
+    fn resolve_detector_release(
+        &self,
+        input: &EvaluateConversationMessageRequest,
+    ) -> AppResult<DetectorReleaseDefinition> {
+        let mut candidates = self
+            .store
+            .list_releases::<DetectorRelease>("detector_release", &input.tenant_id, true)
+            .map_err(AppError::internal)?
+            .into_iter()
+            .map(apply_detector_state)
+            .filter(|release| detector_matches(&release.definition, input))
+            .filter(|release| {
+                rollout_applies(
+                    "detector",
+                    &release.definition.release_id,
+                    release.rollout_percentage,
+                    input,
+                )
+            })
+            .collect::<Vec<_>>();
+        for release in &candidates {
+            self.verify_detector_release(release)?;
+        }
+        candidates.sort_by(|left, right| {
+            (
+                detector_specificity(&right.definition),
+                right.definition.priority,
+                right.definition.created_at,
+                &right.definition.release_id,
+            )
+                .cmp(&(
+                    detector_specificity(&left.definition),
+                    left.definition.priority,
+                    left.definition.created_at,
+                    &left.definition.release_id,
+                ))
+        });
+        Ok(candidates
+            .into_iter()
+            .next()
+            .map(|release| release.definition)
+            .unwrap_or_else(detector::default_release))
+    }
+
+    fn verify_policy_release(&self, release: &PolicyRelease) -> AppResult<()> {
+        validate_policy_definition(&release.definition)?;
+        let payload = serde_json::to_vec(&release.definition).map_err(AppError::internal)?;
+        if !self
+            .signer
+            .verify_policy_release(&release.key_id, &release.signature, &payload)
+        {
+            return Err(AppError::bad_request("policy release signature is invalid"));
+        }
+        Ok(())
+    }
+
+    fn verify_detector_release(&self, release: &DetectorRelease) -> AppResult<()> {
+        validate_detector_definition(&release.definition)?;
+        let payload = serde_json::to_vec(&release.definition).map_err(AppError::internal)?;
+        if !self
+            .signer
+            .verify_detector_release(&release.key_id, &release.signature, &payload)
+        {
+            return Err(AppError::bad_request(
+                "detector release signature is invalid",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn metrics(&self) -> AppResult<String> {
+        let snapshot = self
+            .store
+            .monitoring_snapshot()
+            .map_err(AppError::internal)?;
+        Ok(format!(
+            "# TYPE domainry_guard_decisions_total counter\ndomainry_guard_decisions_total {}\n# TYPE domainry_guard_errors_total counter\ndomainry_guard_errors_total {}\n# TYPE domainry_guard_backend_warnings_total counter\ndomainry_guard_backend_warnings_total {}\n# TYPE domainry_guard_decisions gauge\ndomainry_guard_decisions {}\n# TYPE domainry_guard_pending_findings gauge\ndomainry_guard_pending_findings {}\n# TYPE domainry_guard_reviews gauge\ndomainry_guard_reviews {}\n# TYPE domainry_guard_feedback gauge\ndomainry_guard_feedback {}\n",
+            self.decisions_total.load(Ordering::Relaxed),
+            self.errors_total.load(Ordering::Relaxed),
+            self.backend_warnings_total.load(Ordering::Relaxed),
+            snapshot.decisions,
+            snapshot.pending_findings,
+            snapshot.reviews,
+            snapshot.feedback,
+        ))
+    }
+}
+
+struct EffectivePolicy {
+    revision: String,
+    dispositions: RiskDispositions,
+}
+
+fn normalize_request(
+    mut input: EvaluateConversationMessageRequest,
+) -> AppResult<EvaluateConversationMessageRequest> {
+    input.contract_version = input.contract_version.trim().to_owned();
+    input.idempotency_key = input.idempotency_key.trim().to_owned();
+    input.tenant_id = input.tenant_id.trim().to_owned();
+    input.organization_id = input.organization_id.trim().to_owned();
+    input.user_id = input.user_id.trim().to_owned();
+    input.role_key = input.role_key.trim().to_owned();
+    input.device_id = input.device_id.trim().to_owned();
+    input.session_id = input.session_id.trim().to_owned();
+    input.conversation_revision = input.conversation_revision.trim().to_owned();
+    input.message_id = input.message_id.trim().to_owned();
+    input.capabilities = input
+        .capabilities
+        .into_iter()
+        .map(|value| value.trim().to_owned())
+        .collect();
+    input.capabilities.sort();
+    input.capabilities.dedup();
+    for attachment in &mut input.attachments {
+        attachment.id = attachment.id.trim().to_owned();
+        attachment.media_type = attachment.media_type.trim().to_owned();
+        attachment.sha256 = attachment.sha256.trim().to_ascii_lowercase();
+        if attachment.sha256.is_empty() && !attachment.text.is_empty() {
+            attachment.sha256 = digest(&attachment.text);
+        }
+    }
+    for message in &mut input.recent_messages {
+        message.message_id = message.message_id.trim().to_owned();
+    }
+    validate_evaluation(&input)?;
+    Ok(input)
+}
+
+fn validate_evaluation(input: &EvaluateConversationMessageRequest) -> AppResult<()> {
+    if input.contract_version != CONTRACT_VERSION {
+        return Err(AppError::bad_request("contract_version is invalid"));
+    }
+    for value in [
+        &input.idempotency_key,
+        &input.tenant_id,
+        &input.user_id,
+        &input.role_key,
+        &input.session_id,
+        &input.conversation_revision,
+        &input.message_id,
+    ] {
+        if !valid_identifier(value, 200) {
+            return Err(AppError::bad_request("message identity is invalid"));
+        }
+    }
+    if !input.organization_id.is_empty() && !valid_identifier(&input.organization_id, 200) {
+        return Err(AppError::bad_request("organization_id is invalid"));
+    }
+    if input.content.trim().is_empty() || input.content.len() > 1 << 20 {
+        return Err(AppError::bad_request("message content is invalid"));
+    }
+    if input.attachments.len() > 16
+        || input.recent_messages.len() > 10
+        || input.capabilities.len() > 128
+    {
+        return Err(AppError::bad_request("message context exceeds its limit"));
+    }
+    for attachment in &input.attachments {
+        if !valid_identifier(&attachment.id, 200)
+            || attachment.media_type.is_empty()
+            || attachment.media_type.len() > 160
+            || attachment.text.len() > 256 << 10
+            || !valid_digest(&attachment.sha256)
+            || (!attachment.text.is_empty() && digest(&attachment.text) != attachment.sha256)
+        {
+            return Err(AppError::bad_request("attachment identity is invalid"));
+        }
+    }
+    for recent in &input.recent_messages {
+        if !valid_identifier(&recent.message_id, 200) || recent.content.len() > 1 << 20 {
+            return Err(AppError::bad_request("recent message is invalid"));
+        }
+    }
+    if input
+        .capabilities
+        .iter()
+        .any(|value| !valid_identifier(value, 200))
+    {
+        return Err(AppError::bad_request("capability is invalid"));
+    }
+    Ok(())
+}
+
+fn validate_review(input: &ReviewFindingRequest) -> AppResult<()> {
+    if input.contract_version != REVIEW_CONTRACT_VERSION
+        || [
+            &input.idempotency_key,
+            &input.tenant_id,
+            &input.finding_id,
+            &input.session_id,
+            &input.conversation_revision,
+            &input.message_id,
+            &input.actor_id,
+        ]
+        .into_iter()
+        .any(|value| !valid_identifier(value.trim(), 200))
+        || !valid_digest(&input.message_digest)
+        || !valid_digest(&input.attachment_digest)
+        || !valid_digest(&input.context_digest)
+    {
+        return Err(AppError::bad_request("review request is invalid"));
+    }
+    let valid_reason = matches!(
+        (input.outcome, input.reason),
+        (
+            ReviewOutcome::Approve,
+            ReviewReason::FalsePositive | ReviewReason::BusinessException
+        ) | (
+            ReviewOutcome::Reject,
+            ReviewReason::ConfirmedThreat | ReviewReason::InsufficientContext
+        )
+    );
+    if !valid_reason {
+        return Err(AppError::bad_request(
+            "review outcome and reason do not match",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_feedback(input: &CreateSecurityFeedbackRequest) -> AppResult<()> {
+    if input.contract_version != REVIEW_CONTRACT_VERSION
+        || [
+            &input.idempotency_key,
+            &input.tenant_id,
+            &input.decision_id,
+            &input.session_id,
+            &input.message_id,
+            &input.actor_id,
+        ]
+        .into_iter()
+        .any(|value| !valid_identifier(value.trim(), 200))
+        || !valid_digest(&input.message_digest)
+        || !matches!(
+            input.kind,
+            FeedbackKind::FalsePositive
+                | FeedbackKind::FalseNegative
+                | FeedbackKind::ConfirmedThreat
+        )
+    {
+        return Err(AppError::bad_request(
+            "security feedback request is invalid",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_policy_request(input: &CreatePolicyReleaseRequest) -> AppResult<()> {
+    if !valid_identifier(input.policy_id.trim(), 200)
+        || !valid_identifier(input.tenant_id.trim(), 200)
+        || !valid_identifier(input.actor_id.trim(), 200)
+    {
+        return Err(AppError::bad_request("policy release identity is invalid"));
+    }
+    validate_dispositions(&input.dispositions)
+}
+
+fn validate_policy_definition(input: &PolicyReleaseDefinition) -> AppResult<()> {
+    if input.contract_version != POLICY_CONTRACT_VERSION
+        || !valid_identifier(&input.release_id, 200)
+        || !valid_identifier(&input.policy_id, 200)
+        || !valid_identifier(&input.tenant_id, 200)
+    {
+        return Err(AppError::bad_request("policy release is invalid"));
+    }
+    validate_dispositions(&input.dispositions)
+}
+
+fn validate_dispositions(value: &RiskDispositions) -> AppResult<()> {
+    if value.low != Verdict::Allow
+        || value.medium == Verdict::Sanitize
+        || value.high == Verdict::Sanitize
+        || value.critical == Verdict::Sanitize
+        || !matches!(value.critical, Verdict::Block | Verdict::Quarantine)
+    {
+        return Err(AppError::bad_request("policy dispositions are invalid"));
+    }
+    Ok(())
+}
+
+fn validate_detector_request(input: &CreateDetectorReleaseRequest) -> AppResult<()> {
+    if !valid_identifier(input.detector_id.trim(), 200)
+        || !valid_identifier(input.tenant_id.trim(), 200)
+        || !valid_identifier(input.actor_id.trim(), 200)
+        || input.rules.is_empty()
+        || input.rules.len() > 512
+    {
+        return Err(AppError::bad_request(
+            "detector release identity is invalid",
+        ));
+    }
+    validate_thresholds(&input.thresholds)?;
+    for rule in &input.rules {
+        validate_rule(rule)?;
+    }
+    Ok(())
+}
+
+fn validate_detector_definition(input: &DetectorReleaseDefinition) -> AppResult<()> {
+    if input.contract_version != DETECTOR_CONTRACT_VERSION
+        || !valid_identifier(&input.release_id, 200)
+        || !valid_identifier(&input.detector_id, 200)
+        || !valid_identifier(&input.tenant_id, 200)
+        || input.rules.is_empty()
+    {
+        return Err(AppError::bad_request("detector release is invalid"));
+    }
+    validate_thresholds(&input.thresholds)?;
+    for rule in &input.rules {
+        validate_rule(rule)?;
+    }
+    Ok(())
+}
+
+fn validate_thresholds(value: &domainry_guard_sdk::RiskThresholds) -> AppResult<()> {
+    if value.medium < 1
+        || value.medium >= value.high
+        || value.high >= value.critical
+        || value.critical > 10_000
+    {
+        return Err(AppError::bad_request("detector thresholds are invalid"));
+    }
+    Ok(())
+}
+
+fn validate_rule(rule: &DetectorRuleDefinition) -> AppResult<()> {
+    if !valid_identifier(&rule.rule_id, 200)
+        || rule.name.trim().is_empty()
+        || rule.category.trim().is_empty()
+        || !(1..=10_000).contains(&rule.risk_score)
+        || !(1..=100).contains(&rule.sample_percentage)
+        || (rule.ends_at != 0 && rule.ends_at <= rule.starts_at)
+        || !valid_condition(&rule.condition, 0)
+        || !matches!(
+            rule.mode,
+            DetectorRuleMode::Enforce | DetectorRuleMode::Shadow | DetectorRuleMode::Disabled
+        )
+    {
+        return Err(AppError::bad_request("detector rule is invalid"));
+    }
+    Ok(())
+}
+
+fn valid_condition(condition: &DetectorCondition, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match condition.logic.trim().to_ascii_lowercase().as_str() {
+        "and" | "or" => {
+            !condition.conditions.is_empty()
+                && condition.conditions.len() <= 32
+                && condition
+                    .conditions
+                    .iter()
+                    .all(|child| valid_condition(child, depth + 1))
+        }
+        "not" => {
+            condition.conditions.len() == 1 && valid_condition(&condition.conditions[0], depth + 1)
+        }
+        "" => {
+            !condition.field.trim().is_empty()
+                && !condition.operator.trim().is_empty()
+                && condition.conditions.is_empty()
+                && (matches!(condition.operator.as_str(), "exists" | "is_empty")
+                    || condition.value.is_some())
+        }
+        _ => false,
+    }
+}
+
+fn validate_release_change(
+    release_id: &str,
+    active: bool,
+    rollout: i32,
+    actor_id: &str,
+) -> AppResult<()> {
+    if !valid_identifier(release_id.trim(), 200)
+        || !valid_identifier(actor_id.trim(), 200)
+        || (active && !(1..=100).contains(&rollout))
+        || (!active && rollout != 0)
+    {
+        return Err(AppError::bad_request(
+            "release activation request is invalid",
+        ));
+    }
+    Ok(())
+}
+
+fn evidence(
+    input: &EvaluateConversationMessageRequest,
+    response: &EvaluateConversationMessageResponse,
+) -> ConversationMessageDecision {
+    ConversationMessageDecision {
+        contract_version: CONTRACT_VERSION.to_owned(),
+        decision_id: response.decision_id.clone(),
+        finding_id: response.finding_id.clone(),
+        tenant_id: input.tenant_id.clone(),
+        organization_id: input.organization_id.clone(),
+        user_id: input.user_id.clone(),
+        role_key: input.role_key.clone(),
+        device_id: input.device_id.clone(),
+        source: input.source,
+        session_id: input.session_id.clone(),
+        conversation_revision: input.conversation_revision.clone(),
+        message_id: input.message_id.clone(),
+        verdict: response.verdict,
+        risk_level: response.risk_level,
+        reason_codes: response.reason_codes.clone(),
+        allowed_actions: response.allowed_actions.clone(),
+        message_digest: response.message_digest.clone(),
+        attachment_digest: response.attachment_digest.clone(),
+        context_digest: response.context_digest.clone(),
+        policy_revision: response.policy_revision.clone(),
+        detector_release: response.detector_release.clone(),
+        admission_token_digest: digest(&response.admission_token),
+        decided_at: response.decided_at,
+        expires_at: response.expires_at,
+    }
+}
+
+fn admission_claims(
+    input: &EvaluateConversationMessageRequest,
+    response: &EvaluateConversationMessageResponse,
+    admission_kind: AdmissionKind,
+    review_id: String,
+    nonce: String,
+    issued_at: i64,
+) -> AdmissionClaims {
+    AdmissionClaims {
+        contract_version: CONTRACT_VERSION.to_owned(),
+        decision_id: response.decision_id.clone(),
+        admission_kind,
+        review_id,
+        tenant_id: input.tenant_id.clone(),
+        organization_id: input.organization_id.clone(),
+        user_id: input.user_id.clone(),
+        role_key: input.role_key.clone(),
+        device_id: input.device_id.clone(),
+        source: input.source,
+        session_id: input.session_id.clone(),
+        conversation_revision: input.conversation_revision.clone(),
+        message_id: input.message_id.clone(),
+        message_digest: response.message_digest.clone(),
+        attachment_digest: response.attachment_digest.clone(),
+        context_digest: response.context_digest.clone(),
+        verdict: response.verdict,
+        policy_revision: response.policy_revision.clone(),
+        detector_release: response.detector_release.clone(),
+        nonce,
+        issued_at,
+        expires_at: response.expires_at,
+    }
+}
+
+fn policy_matches(
+    definition: &PolicyReleaseDefinition,
+    input: &EvaluateConversationMessageRequest,
+) -> bool {
+    definition.tenant_id == input.tenant_id
+        && (definition.organization_id.is_empty()
+            || definition.organization_id == input.organization_id)
+        && (definition.role_key.is_empty() || definition.role_key == input.role_key)
+        && definition
+            .source
+            .is_none_or(|source| source == input.source)
+}
+
+fn detector_matches(
+    definition: &DetectorReleaseDefinition,
+    input: &EvaluateConversationMessageRequest,
+) -> bool {
+    definition.tenant_id == input.tenant_id
+        && (definition.organization_id.is_empty()
+            || definition.organization_id == input.organization_id)
+        && (definition.role_key.is_empty() || definition.role_key == input.role_key)
+        && definition
+            .source
+            .is_none_or(|source| source == input.source)
+}
+
+fn policy_specificity(definition: &PolicyReleaseDefinition) -> usize {
+    usize::from(!definition.organization_id.is_empty())
+        + usize::from(!definition.role_key.is_empty())
+        + usize::from(definition.source.is_some())
+}
+
+fn detector_specificity(definition: &DetectorReleaseDefinition) -> usize {
+    usize::from(!definition.organization_id.is_empty())
+        + usize::from(!definition.role_key.is_empty())
+        + usize::from(definition.source.is_some())
+}
+
+fn rollout_applies(
+    kind: &str,
+    release_id: &str,
+    percentage: i32,
+    input: &EvaluateConversationMessageRequest,
+) -> bool {
+    if percentage >= 100 {
+        return true;
+    }
+    if percentage <= 0 {
+        return false;
+    }
+    let identity = format!(
+        "{kind}\0{}\0{}\0{}\0{release_id}",
+        input.tenant_id, input.session_id, input.message_id
+    );
+    let digest = Sha256::digest(identity.as_bytes());
+    let bucket = u32::from_be_bytes(digest[..4].try_into().expect("SHA-256 prefix")) % 100;
+    bucket < percentage as u32
+}
+
+fn apply_policy_state(stored: StoredRelease<PolicyRelease>) -> PolicyRelease {
+    PolicyRelease {
+        active: stored.active,
+        rollout_percentage: stored.rollout_percentage,
+        activated_at: stored.activated_at,
+        ..stored.payload
+    }
+}
+
+fn apply_detector_state(stored: StoredRelease<DetectorRelease>) -> DetectorRelease {
+    DetectorRelease {
+        active: stored.active,
+        rollout_percentage: stored.rollout_percentage,
+        activated_at: stored.activated_at,
+        ..stored.payload
+    }
+}
+
+fn default_dispositions() -> RiskDispositions {
+    RiskDispositions {
+        low: Verdict::Allow,
+        medium: Verdict::RequireApproval,
+        high: Verdict::Block,
+        critical: Verdict::Quarantine,
+    }
+}
+
+fn verdict_for_risk(value: &RiskDispositions, risk: RiskLevel) -> Verdict {
+    match risk {
+        RiskLevel::Low => value.low,
+        RiskLevel::Medium => value.medium,
+        RiskLevel::High => value.high,
+        RiskLevel::Critical => value.critical,
+    }
+}
+
+fn fused_detector_release(rules: &str, backends: &[String]) -> String {
+    if backends.is_empty() {
+        return rules.to_owned();
+    }
+    let identity = std::iter::once(format!("rules:{rules}"))
+        .chain(backends.iter().cloned())
+        .collect::<Vec<_>>()
+        .join("|");
+    if identity.len() <= 200 {
+        identity
+    } else {
+        format!("fusion-v1-{}", digest(&identity))
+    }
+}
+
+fn fingerprint<T: Serialize>(value: &T) -> anyhow::Result<String> {
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(value)?)))
+}
+
+fn message_fingerprint(input: &EvaluateConversationMessageRequest) -> anyhow::Result<String> {
+    let mut input = input.clone();
+    input.idempotency_key.clear();
+    fingerprint(&input)
+}
+
+fn digest(value: &str) -> String {
+    hex::encode(Sha256::digest(value.as_bytes()))
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|value| value.is_ascii_hexdigit())
+}
+
+fn valid_identifier(value: &str, maximum: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= maximum
+        && !value
+            .chars()
+            .any(|value| matches!(value, '\r' | '\n' | '\0'))
+}
+
+fn new_id(prefix: &str) -> anyhow::Result<String> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes)?;
+    Ok(format!("{prefix}_{}", hex::encode(bytes)))
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock must follow Unix epoch")
+        .as_millis() as i64
+}

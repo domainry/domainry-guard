@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domainry.dev/contracts/guard/admission-claims-v1.schema.json",
+  "title": "Domainry Guard Admission Claims v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "decision_id",
+    "admission_kind",
+    "tenant_id",
+    "user_id",
+    "role_key",
+    "source",
+    "session_id",
+    "conversation_revision",
+    "message_id",
+    "message_digest",
+    "attachment_digest",
+    "context_digest",
+    "verdict",
+    "policy_revision",
+    "detector_release",
+    "nonce",
+    "issued_at",
+    "expires_at"
+  ],
+  "properties": {
+    "contract_version": { "const": "conversation-message-admission-v1" },
+    "decision_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "admission_kind": { "enum": ["automatic", "human_review"] },
+    "review_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "tenant_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "organization_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "user_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "role_key": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "device_id": { "type": "string", "maxLength": 200 },
+    "source": { "enum": ["desktop", "web", "mobile", "agent", "automation", "integration", "api"] },
+    "session_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "conversation_revision": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "message_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "message_digest": { "$ref": "evaluate-conversation-message-response-v1.schema.json#/$defs/digest" },
+    "attachment_digest": { "$ref": "evaluate-conversation-message-response-v1.schema.json#/$defs/digest" },
+    "context_digest": { "$ref": "evaluate-conversation-message-response-v1.schema.json#/$defs/digest" },
+    "verdict": { "enum": ["allow", "sanitize"] },
+    "policy_revision": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "detector_release": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "nonce": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "issued_at": { "type": "integer" },
+    "expires_at": { "type": "integer" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "admission_kind": { "const": "human_review" } } },
+      "then": { "required": ["review_id"] }
+    }
+  ]
+}
