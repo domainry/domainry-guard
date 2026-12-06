@@ -1,6 +1,5 @@
 use crate::contract::{
-    AdmissionConsumption, ConversationMessageDecision, HumanReview, SecurityFeedback,
-    SecurityFinding,
+    ConversationMessageDecision, HumanReview, SecurityFeedback, SecurityFinding,
 };
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -379,11 +378,13 @@ impl Store {
             .connection
             .lock()
             .expect("Guard database mutex poisoned");
-        let total = connection.query_row(
+        let total: i64 = connection.query_row(
             &format!("SELECT COUNT(*) FROM guard_decisions AS decision LEFT JOIN guard_reviews AS review ON review.finding_id = decision.finding_id WHERE decision.tenant_id = ?1 AND decision.finding_id IS NOT NULL AND {status_sql}"),
             params![tenant_id],
-            |row| row.get::<_, usize>(0),
+            |row| row.get(0),
         )?;
+        let total = usize::try_from(total)?;
+        let limit = i64::try_from(limit)?;
         let mut statement = connection.prepare(&format!(
             "SELECT decision.evidence_json, COALESCE(review.review_id, ''), COALESCE(review.outcome, ''), COALESCE(review.reason, ''), COALESCE(review.reviewed_at, 0) FROM guard_decisions AS decision LEFT JOIN guard_reviews AS review ON review.finding_id = decision.finding_id WHERE decision.tenant_id = ?1 AND decision.finding_id IS NOT NULL AND {status_sql} ORDER BY decision.decided_at DESC LIMIT ?2"
         ))?;
@@ -661,15 +662,16 @@ impl Store {
             params![release_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let action = if active {
+            format!("{kind}.activated")
+        } else {
+            format!("{kind}.deactivated")
+        };
         append_audit(
             &transaction,
             &tenant_id,
             actor_id,
-            if active {
-                &format!("{kind}.activated")
-            } else {
-                &format!("{kind}.deactivated")
-            },
+            &action,
             kind,
             release_id,
             serde_json::json!({"rollout_percentage": rollout_percentage}),
@@ -689,9 +691,10 @@ impl Store {
             .connection
             .lock()
             .expect("Guard database mutex poisoned");
+        let pending_findings: i64 = connection.query_row("SELECT COUNT(*) FROM guard_decisions AS decision LEFT JOIN guard_reviews AS review ON review.finding_id = decision.finding_id WHERE decision.finding_id IS NOT NULL AND review.review_id IS NULL", [], |row| row.get(0))?;
         Ok(MonitoringSnapshot {
             decisions: count(&connection, "guard_decisions")?,
-            pending_findings: connection.query_row("SELECT COUNT(*) FROM guard_decisions AS decision LEFT JOIN guard_reviews AS review ON review.finding_id = decision.finding_id WHERE decision.finding_id IS NOT NULL AND review.review_id IS NULL", [], |row| row.get(0))?,
+            pending_findings: u64::try_from(pending_findings)?,
             reviews: count(&connection, "guard_reviews")?,
             feedback: count(&connection, "guard_feedback")?,
         })
@@ -777,11 +780,10 @@ fn new_id(prefix: &str) -> Result<String> {
 }
 
 fn count(connection: &Connection, table: &str) -> Result<u64> {
-    Ok(
-        connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-            row.get(0)
-        })?,
-    )
+    let count: i64 = connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+        row.get(0)
+    })?;
+    Ok(u64::try_from(count)?)
 }
 
 fn decode_column<T: DeserializeOwned>(payload: &[u8], index: usize) -> rusqlite::Result<T> {

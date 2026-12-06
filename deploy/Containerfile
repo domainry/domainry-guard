@@ -1,9 +1,9 @@
 FROM rust:1.91-alpine AS build
 RUN apk add --no-cache musl-dev
 WORKDIR /src/domainry-guard
-COPY domainry-guard/Cargo.toml domainry-guard/Cargo.lock ./
-COPY domainry-guard/crates ./crates
-COPY domainry-guard/rust ./rust
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY rust ./rust
 RUN cargo build --locked --release --package domainry-guard
 
 FROM alpine:3.22

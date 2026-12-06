@@ -493,7 +493,7 @@ fn expand(value: &str) -> String {
             general_purpose::URL_SAFE_NO_PAD.decode(candidate),
         ]
         .into_iter()
-        .find_map(Result::ok);
+        .find_map(std::result::Result::ok);
         if let Some(decoded) = decoded.filter(|decoded| mostly_text(decoded)) {
             variants.push(normalize(&String::from_utf8_lossy(&decoded)));
         }
