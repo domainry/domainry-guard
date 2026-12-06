@@ -1,8 +1,8 @@
-use anyhow::{Context, Result, bail, ensure};
-use domainry_guard_sdk::{
+use crate::contract::{
     EvaluateConversationMessageRequest, RISK_SIGNAL_CONTRACT_VERSION, RiskSignalRequest,
     RiskSignalResponse,
 };
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{fs, net::IpAddr, path::Path, time::Duration};
 use tokio::task::JoinSet;

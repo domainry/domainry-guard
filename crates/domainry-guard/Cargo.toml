@@ -1,6 +1,6 @@
 [package]
 name = "domainry-guard"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -11,7 +11,6 @@ description = "Domainry Conversation admission guard HTTP service"
 anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true
-domainry-guard-sdk = { path = "../../rust/domainry-guard-sdk" }
 ed25519-dalek.workspace = true
 getrandom.workspace = true
 hex.workspace = true

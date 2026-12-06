@@ -1,8 +1,8 @@
-use anyhow::{Context, Result, bail};
-use base64::{Engine, engine::general_purpose};
-use domainry_guard_sdk::{
+use crate::contract::{
     AdmissionClaims, AdmissionKind, CONTRACT_VERSION, CurrentKeyResponse, Verdict,
 };
+use anyhow::{Context, Result, bail};
+use base64::{Engine, engine::general_purpose};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fs, path::Path, time::Duration};

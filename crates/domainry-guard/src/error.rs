@@ -1,5 +1,5 @@
+use crate::contract::ErrorResponse;
 use axum::{Json, http::StatusCode, response::IntoResponse};
-use domainry_guard_sdk::ErrorResponse;
 use std::collections::HashMap;
 
 #[derive(Debug, thiserror::Error)]

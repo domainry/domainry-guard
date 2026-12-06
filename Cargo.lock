@@ -276,12 +276,11 @@ dependencies = [
 
 [[package]]
 name = "domainry-guard"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
  "base64",
- "domainry-guard-sdk",
  "ed25519-dalek",
  "getrandom 0.3.4",
  "hex",
@@ -295,20 +294,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "url",
-]
-
-[[package]]
-name = "domainry-guard-sdk"
-version = "0.1.0"
-dependencies = [
- "base64",
- "ed25519-dalek",
- "hex",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
 ]
 
 [[package]]

@@ -1,6 +1,7 @@
 mod api;
 mod auth;
 mod config;
+mod contract;
 mod detector;
 mod error;
 mod risk_backend;

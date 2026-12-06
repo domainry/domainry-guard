@@ -1,8 +1,8 @@
-use anyhow::{Context, Result, bail};
-use domainry_guard_sdk::{
+use crate::contract::{
     AdmissionConsumption, ConversationMessageDecision, HumanReview, SecurityFeedback,
     SecurityFinding,
 };
+use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{path::Path, sync::Mutex};

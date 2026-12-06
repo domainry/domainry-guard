@@ -1,5 +1,5 @@
+use crate::contract::MessageSource;
 use anyhow::{Context, Result, bail};
-use domainry_guard_sdk::MessageSource;
 use serde::Deserialize;
 use std::{
     collections::HashSet,

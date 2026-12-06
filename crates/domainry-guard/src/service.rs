@@ -1,21 +1,22 @@
 use crate::{
+    contract::{
+        ActivatePolicyReleaseRequest, AdmissionClaims, AdmissionConsumption, AdmissionKind,
+        CONTRACT_VERSION, ConsumeAdmissionRequest, ConversationMessageDecision,
+        CreateDetectorReleaseRequest, CreatePolicyReleaseRequest, CreateSecurityFeedbackRequest,
+        CurrentKeyResponse, DETECTOR_CONTRACT_VERSION, DeactivatePolicyReleaseRequest,
+        DetectorCondition, DetectorRelease, DetectorReleaseDefinition, DetectorReleaseList,
+        DetectorRuleDefinition, DetectorRuleMode, DispositionAction,
+        EvaluateConversationMessageRequest, EvaluateConversationMessageResponse, FeedbackKind,
+        HumanReview, MessageSource, POLICY_CONTRACT_VERSION, PolicyRelease,
+        PolicyReleaseDefinition, PolicyReleaseList, REVIEW_CONTRACT_VERSION, ReviewFindingRequest,
+        ReviewOutcome, ReviewReason, RiskAggregation, RiskDispositions, RiskLevel,
+        SecurityFeedback, SecurityFinding, Verdict,
+    },
     detector,
     error::{AppError, AppResult},
     risk_backend::RiskBackends,
     signer::Signer,
     store::{ConsumptionStatus, FindingList, FindingStatus, Store, StoredDecision, StoredRelease},
-};
-use domainry_guard_sdk::{
-    ActivatePolicyReleaseRequest, AdmissionClaims, AdmissionConsumption, AdmissionKind,
-    CONTRACT_VERSION, ConsumeAdmissionRequest, ConversationMessageDecision,
-    CreateDetectorReleaseRequest, CreatePolicyReleaseRequest, CreateSecurityFeedbackRequest,
-    CurrentKeyResponse, DETECTOR_CONTRACT_VERSION, DeactivatePolicyReleaseRequest,
-    DetectorCondition, DetectorRelease, DetectorReleaseDefinition, DetectorReleaseList,
-    DetectorRuleDefinition, DetectorRuleMode, DispositionAction,
-    EvaluateConversationMessageRequest, EvaluateConversationMessageResponse, FeedbackKind,
-    HumanReview, MessageSource, POLICY_CONTRACT_VERSION, PolicyRelease, PolicyReleaseDefinition,
-    PolicyReleaseList, REVIEW_CONTRACT_VERSION, ReviewFindingRequest, ReviewOutcome, ReviewReason,
-    RiskAggregation, RiskDispositions, RiskLevel, SecurityFeedback, SecurityFinding, Verdict,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -1023,7 +1024,7 @@ fn validate_detector_definition(input: &DetectorReleaseDefinition) -> AppResult<
     Ok(())
 }
 
-fn validate_thresholds(value: &domainry_guard_sdk::RiskThresholds) -> AppResult<()> {
+fn validate_thresholds(value: &crate::contract::RiskThresholds) -> AppResult<()> {
     if value.medium < 1
         || value.medium >= value.high
         || value.high >= value.critical

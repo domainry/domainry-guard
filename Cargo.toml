@@ -1,7 +1,6 @@
 [workspace]
 members = [
   "crates/domainry-guard",
-  "rust/domainry-guard-sdk",
 ]
 resolver = "2"
 

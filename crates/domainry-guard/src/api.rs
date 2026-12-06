@@ -1,5 +1,10 @@
 use crate::{
     auth::{Operation, Principal, Registry},
+    contract::{
+        ActivatePolicyReleaseRequest, ConsumeAdmissionRequest, CreateDetectorReleaseRequest,
+        CreatePolicyReleaseRequest, CreateSecurityFeedbackRequest, DeactivatePolicyReleaseRequest,
+        EvaluateConversationMessageRequest, ReviewFindingRequest,
+    },
     error::{AppError, AppResult},
     service::Service,
 };
@@ -11,11 +16,6 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
-};
-use domainry_guard_sdk::{
-    ActivatePolicyReleaseRequest, ConsumeAdmissionRequest, CreateDetectorReleaseRequest,
-    CreatePolicyReleaseRequest, CreateSecurityFeedbackRequest, DeactivatePolicyReleaseRequest,
-    EvaluateConversationMessageRequest, ReviewFindingRequest,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -98,7 +98,7 @@ async fn evaluate(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(input): Json<EvaluateConversationMessageRequest>,
-) -> AppResult<Json<domainry_guard_sdk::EvaluateConversationMessageResponse>> {
+) -> AppResult<Json<crate::contract::EvaluateConversationMessageResponse>> {
     let principal = authorize(&state, &headers, Operation::Evaluate)?;
     if !principal.allows_source(input.source) {
         return Err(AppError::forbidden(
@@ -112,7 +112,7 @@ async fn evaluate(
 async fn current_key(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> AppResult<Json<domainry_guard_sdk::CurrentKeyResponse>> {
+) -> AppResult<Json<crate::contract::CurrentKeyResponse>> {
     authorize(&state, &headers, Operation::Admission)?;
     Ok(Json(state.service.current_key()))
 }
@@ -121,7 +121,7 @@ async fn admission_key(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(key_id): Path<String>,
-) -> AppResult<Json<domainry_guard_sdk::CurrentKeyResponse>> {
+) -> AppResult<Json<crate::contract::CurrentKeyResponse>> {
     authorize(&state, &headers, Operation::Admission)?;
     state
         .service
@@ -139,7 +139,7 @@ async fn consume_admission(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(input): Json<ConsumeAdmissionRequest>,
-) -> AppResult<Json<domainry_guard_sdk::AdmissionConsumption>> {
+) -> AppResult<Json<crate::contract::AdmissionConsumption>> {
     authorize(&state, &headers, Operation::Admission)?;
     Ok(Json(state.service.consume_admission(input)?))
 }
@@ -148,7 +148,7 @@ async fn decision(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(decision_id): Path<String>,
-) -> AppResult<Json<domainry_guard_sdk::ConversationMessageDecision>> {
+) -> AppResult<Json<crate::contract::ConversationMessageDecision>> {
     authorize(&state, &headers, Operation::Evidence)?;
     state
         .service
@@ -166,7 +166,7 @@ async fn finding(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(finding_id): Path<String>,
-) -> AppResult<Json<domainry_guard_sdk::SecurityFinding>> {
+) -> AppResult<Json<crate::contract::SecurityFinding>> {
     authorize(&state, &headers, Operation::Evidence)?;
     state
         .service
@@ -205,7 +205,7 @@ async fn review_finding(
     headers: HeaderMap,
     Path(finding_id): Path<String>,
     Json(input): Json<ReviewFindingRequest>,
-) -> AppResult<Json<domainry_guard_sdk::HumanReview>> {
+) -> AppResult<Json<crate::contract::HumanReview>> {
     authorize(&state, &headers, Operation::Review)?;
     if input.finding_id.trim() != finding_id.trim() {
         return Err(AppError::bad_request(
@@ -219,7 +219,7 @@ async fn create_feedback(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(input): Json<CreateSecurityFeedbackRequest>,
-) -> AppResult<(StatusCode, Json<domainry_guard_sdk::SecurityFeedback>)> {
+) -> AppResult<(StatusCode, Json<crate::contract::SecurityFeedback>)> {
     authorize(&state, &headers, Operation::Feedback)?;
     Ok((
         StatusCode::CREATED,
@@ -231,7 +231,7 @@ async fn create_policy_release(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(input): Json<CreatePolicyReleaseRequest>,
-) -> AppResult<(StatusCode, Json<domainry_guard_sdk::PolicyRelease>)> {
+) -> AppResult<(StatusCode, Json<crate::contract::PolicyRelease>)> {
     authorize(&state, &headers, Operation::Policy)?;
     Ok((
         StatusCode::CREATED,
@@ -249,7 +249,7 @@ async fn list_policy_releases(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<TenantQuery>,
-) -> AppResult<Json<domainry_guard_sdk::PolicyReleaseList>> {
+) -> AppResult<Json<crate::contract::PolicyReleaseList>> {
     authorize(&state, &headers, Operation::Policy)?;
     Ok(Json(state.service.list_policy_releases(&query.tenant_id)?))
 }
@@ -259,7 +259,7 @@ async fn activate_policy_release(
     headers: HeaderMap,
     Path(release_id): Path<String>,
     Json(input): Json<ActivatePolicyReleaseRequest>,
-) -> AppResult<Json<domainry_guard_sdk::PolicyRelease>> {
+) -> AppResult<Json<crate::contract::PolicyRelease>> {
     authorize(&state, &headers, Operation::Policy)?;
     state
         .service
@@ -278,7 +278,7 @@ async fn deactivate_policy_release(
     headers: HeaderMap,
     Path(release_id): Path<String>,
     Json(input): Json<DeactivatePolicyReleaseRequest>,
-) -> AppResult<Json<domainry_guard_sdk::PolicyRelease>> {
+) -> AppResult<Json<crate::contract::PolicyRelease>> {
     authorize(&state, &headers, Operation::Policy)?;
     state
         .service
@@ -296,7 +296,7 @@ async fn create_detector_release(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(input): Json<CreateDetectorReleaseRequest>,
-) -> AppResult<(StatusCode, Json<domainry_guard_sdk::DetectorRelease>)> {
+) -> AppResult<(StatusCode, Json<crate::contract::DetectorRelease>)> {
     authorize(&state, &headers, Operation::Detector)?;
     Ok((
         StatusCode::CREATED,
@@ -308,7 +308,7 @@ async fn list_detector_releases(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<TenantQuery>,
-) -> AppResult<Json<domainry_guard_sdk::DetectorReleaseList>> {
+) -> AppResult<Json<crate::contract::DetectorReleaseList>> {
     authorize(&state, &headers, Operation::Detector)?;
     Ok(Json(
         state.service.list_detector_releases(&query.tenant_id)?,
@@ -320,7 +320,7 @@ async fn activate_detector_release(
     headers: HeaderMap,
     Path(release_id): Path<String>,
     Json(input): Json<ActivatePolicyReleaseRequest>,
-) -> AppResult<Json<domainry_guard_sdk::DetectorRelease>> {
+) -> AppResult<Json<crate::contract::DetectorRelease>> {
     authorize(&state, &headers, Operation::Detector)?;
     state
         .service
@@ -339,7 +339,7 @@ async fn deactivate_detector_release(
     headers: HeaderMap,
     Path(release_id): Path<String>,
     Json(input): Json<DeactivatePolicyReleaseRequest>,
-) -> AppResult<Json<domainry_guard_sdk::DetectorRelease>> {
+) -> AppResult<Json<crate::contract::DetectorRelease>> {
     authorize(&state, &headers, Operation::Detector)?;
     state
         .service

@@ -1,9 +1,9 @@
-use base64::{Engine, engine::general_purpose};
-use domainry_guard_sdk::{
+use crate::contract::{
     DetectorCondition, DetectorReleaseDefinition, DetectorRuleDefinition, DetectorRuleMode,
     EvaluateConversationMessageRequest, MessageSource, RiskAggregation, RiskLevel, RiskThresholds,
     Verdict,
 };
+use base64::{Engine, engine::general_purpose};
 use regex::Regex;
 use serde_json::{Number, Value};
 use std::{collections::BTreeSet, sync::OnceLock};
@@ -118,7 +118,7 @@ pub fn default_release() -> DetectorReleaseDefinition {
         )
         .collect();
     DetectorReleaseDefinition {
-        contract_version: domainry_guard_sdk::DETECTOR_CONTRACT_VERSION.to_owned(),
+        contract_version: crate::contract::DETECTOR_CONTRACT_VERSION.to_owned(),
         release_id: DEFAULT_RELEASE_ID.to_owned(),
         detector_id: "builtin-conversation-detector".to_owned(),
         tenant_id: String::new(),

@@ -4,7 +4,7 @@
 
 它不代理模型 Provider，不持有模型凭据，也不重复扫描规划、摘要、记忆压缩或模型重试。Goose Runtime 的工具调用安全检查仍是独立的执行阶段纵深防御。
 
-Guard 是 Rust 实现的独立 HTTP 服务。业务服务只能通过版本化 HTTP Contract/SDK 调用它，不能导入服务端规则引擎、复制规则源码或在本进程内绕过准入判定。
+Guard 是 Rust 实现的独立 HTTP 服务。业务服务只能通过版本化 HTTP Contract 调用它，不能把 Guard 当成包依赖，不能导入服务端规则引擎、复制规则源码或在本进程内绕过准入判定。
 
 ## 当前边界
 
@@ -46,7 +46,7 @@ Guard 是 Rust 实现的独立 HTTP 服务。业务服务只能通过版本化 H
 - 检测器规则包的创建、激活和停用也写入同一脱敏审计流，只记录规则数量、版本、Actor 和灰度比例。
 - Guard 对阻断、待审、隔离、高风险放行、人工复核和安全反馈写入脱敏审计事件；事件只包含 ID、原因码、风险、策略和检测器版本，不包含消息或附件正文。
 - `/metrics` 除判定量与延迟外还暴露待复核 Finding 数、人工复核结果以及三类安全反馈计数，所有指标保持低基数，不使用 tenant、user、session 或 message 标签。
-- `rust/domainry-guard-sdk` 与 Go `contract`/`client` 包都提供版本化 Contract、HTTP Client、跨语言一致的摘要计算和 Ed25519 AdmissionToken 本地验签；`evaluate_and_verify` / `EvaluateAndVerify` 同时核对 Decision、消息事实和签名 Claims，并在密钥轮换时按 Token 的 `key_id` 获取并校验历史公钥。Go 调用方通过 `ConsumeVerifiedAdmission` 再核对消费回执中的 Decision、nonce 与稳定 `consumption_id`，调用服务不复制 Guard 协议字段和签名逻辑。
+- `contract/*.schema.json` 是跨语言 HTTP Contract 的发布源。调用方只按 HTTP Contract 发送消息并在本进程内核对 Decision、消息事实、Ed25519 AdmissionToken 和消费回执；`domainry-guard` 不发布 SDK，调用方也不依赖 Guard 仓库源码。
 - Prompt Injection 分类器适配器位于 `domainry-guard` 进程内部，负责组合当前消息、最近用户消息和本次附件文本，调用 Hugging Face 兼容 Endpoint 并把模型标签规范化为 0–100 风险分；它不是独立服务、没有额外端口，也不接触 Admission 签名能力。
 - 检测器发布门禁由 `domainry-evaluation` 的可复用 CI 工作流直接调用本服务 HTTP Contract；Evaluation 使用独立、只允许 `evaluate + source=api` 的 caller Token，覆盖正常消息、Prompt Injection、越权、工具/审批绕过和受保护数据披露。Guard 与 Evaluation 都不增加 Guard 专用 CLI，门禁报告删除 AdmissionToken 和场景正文，并要求每条 Decision 可证明命中待发布 Detector Release。
 
