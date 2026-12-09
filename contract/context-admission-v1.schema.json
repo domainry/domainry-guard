@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domainry.dev/contracts/guard/context-admission-v1.schema.json",
+  "title": "Praxis Context Admission v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version", "idempotency_key", "runtime_id", "workspace_id", "request_id",
+    "route_key", "route_revision", "context_id", "source", "media_type", "content"
+  ],
+  "properties": {
+    "contract_version": { "const": "context-admission-v1" },
+    "idempotency_key": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "runtime_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "workspace_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "request_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "route_key": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "route_revision": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "context_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "source": { "enum": ["tool_result", "web", "knowledge_base", "repository", "attachment"] },
+    "media_type": {
+      "enum": [
+        "text/plain", "text/markdown", "text/html", "text/csv", "application/json",
+        "application/x-ndjson", "application/xml", "text/xml"
+      ]
+    },
+    "content": { "type": "string", "minLength": 1, "maxLength": 1048576 }
+  }
+}

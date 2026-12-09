@@ -61,6 +61,7 @@ impl HumanOperation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceOperation {
     Evaluate(MessageSource),
+    ContextEvaluate,
     AdmissionTrustBundleRead,
     AdmissionConsume,
     MetricsRead,
@@ -70,6 +71,7 @@ impl ServiceOperation {
     fn grant(self) -> Grant {
         match self {
             Self::Evaluate(source) => Grant::new("guard_message", evaluation_action(source)),
+            Self::ContextEvaluate => Grant::new("guard_context", "evaluate"),
             Self::AdmissionTrustBundleRead => Grant::new("guard_admission", "trust_bundle_read"),
             Self::AdmissionConsume => Grant::new("guard_admission", "consume"),
             Self::MetricsRead => Grant::new("guard_metrics", "read"),

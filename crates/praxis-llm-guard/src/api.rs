@@ -4,12 +4,12 @@ use crate::{
         ServicePrincipal,
     },
     contract::{
-        ActivatePolicyReleaseRequest, Attachment, ConsumeAdmissionRequest,
+        ActivatePolicyReleaseRequest, Attachment, ConsumeAdmissionRequest, ContextSource,
         CreateDetectorReleaseRequest, CreatePolicyReleaseRequest, CreateSecurityFeedbackRequest,
         DeactivatePolicyReleaseRequest, DetectorReleaseDefinition, DetectorRuleDefinition,
-        FeedbackKind, MessageSource, MessageUse, PolicyReleaseDefinition, RecentMessage,
-        ReviewFindingRequest, ReviewOutcome, ReviewReason, RiskAggregation, RiskDispositions,
-        RiskThresholds, SimulateConversationMessageRequest,
+        EvaluateContextRequest, FeedbackKind, MessageSource, MessageUse, PolicyReleaseDefinition,
+        RecentMessage, ReviewFindingRequest, ReviewOutcome, ReviewReason, RiskAggregation,
+        RiskDispositions, RiskThresholds, SimulateConversationMessageRequest,
     },
     error::{AppError, AppResult},
     service::Service,
@@ -61,6 +61,41 @@ struct EvaluateMessageBody {
     capabilities: Vec<String>,
     #[serde(default)]
     recent_messages: Vec<RecentMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EvaluateContextBody {
+    contract_version: String,
+    idempotency_key: String,
+    runtime_id: String,
+    workspace_id: String,
+    request_id: String,
+    route_key: String,
+    route_revision: String,
+    context_id: String,
+    source: ContextSource,
+    media_type: String,
+    content: String,
+}
+
+impl EvaluateContextBody {
+    fn bind(self, principal: &ServicePrincipal) -> EvaluateContextRequest {
+        EvaluateContextRequest {
+            contract_version: self.contract_version,
+            idempotency_key: self.idempotency_key,
+            tenant_id: principal.tenant_id.clone(),
+            runtime_id: self.runtime_id,
+            workspace_id: self.workspace_id,
+            request_id: self.request_id,
+            route_key: self.route_key,
+            route_revision: self.route_revision,
+            context_id: self.context_id,
+            source: self.source,
+            media_type: self.media_type,
+            content: self.content,
+        }
+    }
 }
 
 impl EvaluateMessageBody {
@@ -183,6 +218,7 @@ pub fn router(
         .route("/ready", get(ready))
         .route("/metrics", get(metrics))
         .route("/v1/conversation-messages/evaluate", post(evaluate))
+        .route("/v1/contexts/evaluate", post(evaluate_context))
         .route("/v1/conversation-messages/simulate", post(simulate))
         .route(
             "/v1/conversation-message-decisions/{decision_id}",
@@ -234,7 +270,7 @@ async fn live() -> Json<serde_json::Value> {
 }
 
 async fn ready(State(state): State<AppState>) -> AppResult<Json<serde_json::Value>> {
-    state.service.ready()?;
+    state.service.ready().await?;
     Ok(Json(serde_json::json!({"status": "ready"})))
 }
 
@@ -242,7 +278,7 @@ async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> AppResult
     authorize_service(&state, &headers, ServiceOperation::MetricsRead)?;
     Ok((
         [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
-        state.service.metrics()?,
+        state.service.metrics().await?,
     )
         .into_response())
 }
@@ -263,6 +299,20 @@ async fn evaluate(
         authorize_human_token(&state, subject_token, HumanOperation::MessageSubmit).await?;
     require_same_tenant(&service, &subject)?;
     Ok(Json(state.service.evaluate(input.bind(&subject)).await?))
+}
+
+async fn evaluate_context(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<EvaluateContextBody>,
+) -> AppResult<Json<crate::contract::EvaluateContextResponse>> {
+    let principal = authorize_service(&state, &headers, ServiceOperation::ContextEvaluate)?;
+    Ok(Json(
+        state
+            .service
+            .evaluate_context(input.bind(&principal))
+            .await?,
+    ))
 }
 
 async fn simulate(
@@ -302,7 +352,8 @@ async fn consume_admission(
     Ok(Json(
         state
             .service
-            .consume_admission(input, &principal.tenant_id)?,
+            .consume_admission(input, &principal.tenant_id)
+            .await?,
     ))
 }
 
@@ -312,13 +363,16 @@ async fn decision(
     Path(decision_id): Path<String>,
 ) -> AppResult<Json<crate::contract::ConversationMessageDecision>> {
     let principal = authorize_human(&state, &headers, HumanOperation::DecisionRead).await?;
-    let decision = state.service.decision(&decision_id)?.ok_or_else(|| {
-        AppError::not_found(
-            "guard.decision_not_found",
-            "Conversation message decision was not found",
-        )
-    })?;
-    ensure_tenant_visible(&decision.tenant_id, &principal)?;
+    let decision = state
+        .service
+        .decision(&principal.tenant_id, &decision_id)
+        .await?
+        .ok_or_else(|| {
+            AppError::not_found(
+                "guard.decision_not_found",
+                "Conversation message decision was not found",
+            )
+        })?;
     Ok(Json(decision))
 }
 
@@ -328,10 +382,13 @@ async fn finding(
     Path(finding_id): Path<String>,
 ) -> AppResult<Json<crate::contract::SecurityFinding>> {
     let principal = authorize_human(&state, &headers, HumanOperation::FindingRead).await?;
-    let finding = state.service.finding(&finding_id)?.ok_or_else(|| {
-        AppError::not_found("guard.finding_not_found", "Security finding was not found")
-    })?;
-    ensure_tenant_visible(&finding.tenant_id, &principal)?;
+    let finding = state
+        .service
+        .finding(&principal.tenant_id, &finding_id)
+        .await?
+        .ok_or_else(|| {
+            AppError::not_found("guard.finding_not_found", "Security finding was not found")
+        })?;
     Ok(Json(finding))
 }
 
@@ -350,11 +407,12 @@ async fn list_findings(
     Query(query): Query<FindingQuery>,
 ) -> AppResult<Json<crate::store::FindingList>> {
     let principal = authorize_human(&state, &headers, HumanOperation::FindingRead).await?;
-    Ok(Json(state.service.list_findings(
-        &principal.tenant_id,
-        &query.status,
-        query.limit,
-    )?))
+    Ok(Json(
+        state
+            .service
+            .list_findings(&principal.tenant_id, &query.status, query.limit)
+            .await?,
+    ))
 }
 
 async fn review_finding(
@@ -384,7 +442,7 @@ async fn review_finding(
         reason: input.reason,
         actor_id: principal.user_id,
     };
-    Ok(Json(state.service.review_finding(input)?))
+    Ok(Json(state.service.review_finding(input).await?))
 }
 
 async fn create_feedback(
@@ -406,7 +464,7 @@ async fn create_feedback(
     };
     Ok((
         StatusCode::CREATED,
-        Json(state.service.create_feedback(input)?),
+        Json(state.service.create_feedback(input).await?),
     ))
 }
 
@@ -428,7 +486,7 @@ async fn create_policy_release(
     };
     Ok((
         StatusCode::CREATED,
-        Json(state.service.create_policy_release(input)?),
+        Json(state.service.create_policy_release(input).await?),
     ))
 }
 
@@ -438,7 +496,10 @@ async fn list_policy_releases(
 ) -> AppResult<Json<crate::contract::PolicyReleaseList>> {
     let principal = authorize_human(&state, &headers, HumanOperation::PolicyRead).await?;
     Ok(Json(
-        state.service.list_policy_releases(&principal.tenant_id)?,
+        state
+            .service
+            .list_policy_releases(&principal.tenant_id)
+            .await?,
     ))
 }
 
@@ -461,7 +522,8 @@ async fn activate_policy_release(
             true,
             input.rollout_percentage,
             &input.actor_id,
-        )?
+        )
+        .await?
         .map(Json)
         .ok_or_else(|| {
             AppError::not_found(
@@ -483,7 +545,8 @@ async fn deactivate_policy_release(
     };
     state
         .service
-        .set_policy_release_active(&principal.tenant_id, &release_id, false, 0, &input.actor_id)?
+        .set_policy_release_active(&principal.tenant_id, &release_id, false, 0, &input.actor_id)
+        .await?
         .map(Json)
         .ok_or_else(|| {
             AppError::not_found(
@@ -513,7 +576,7 @@ async fn create_detector_release(
     };
     Ok((
         StatusCode::CREATED,
-        Json(state.service.create_detector_release(input)?),
+        Json(state.service.create_detector_release(input).await?),
     ))
 }
 
@@ -523,7 +586,10 @@ async fn list_detector_releases(
 ) -> AppResult<Json<crate::contract::DetectorReleaseList>> {
     let principal = authorize_human(&state, &headers, HumanOperation::DetectorRead).await?;
     Ok(Json(
-        state.service.list_detector_releases(&principal.tenant_id)?,
+        state
+            .service
+            .list_detector_releases(&principal.tenant_id)
+            .await?,
     ))
 }
 
@@ -546,7 +612,8 @@ async fn activate_detector_release(
             true,
             input.rollout_percentage,
             &input.actor_id,
-        )?
+        )
+        .await?
         .map(Json)
         .ok_or_else(|| {
             AppError::not_found(
@@ -568,7 +635,8 @@ async fn deactivate_detector_release(
     };
     state
         .service
-        .set_detector_release_active(&principal.tenant_id, &release_id, false, 0, &input.actor_id)?
+        .set_detector_release_active(&principal.tenant_id, &release_id, false, 0, &input.actor_id)
+        .await?
         .map(Json)
         .ok_or_else(|| {
             AppError::not_found(
@@ -655,16 +723,6 @@ fn require_same_tenant(service: &ServicePrincipal, subject: &HumanPrincipal) -> 
         return Err(AppError::forbidden(
             "guard.tenant_scope_mismatch",
             "Service and subject tenant scopes do not match",
-        ));
-    }
-    Ok(())
-}
-
-fn ensure_tenant_visible(tenant_id: &str, principal: &HumanPrincipal) -> AppResult<()> {
-    if tenant_id != principal.tenant_id {
-        return Err(AppError::not_found(
-            "guard.resource_not_found",
-            "Guard resource was not found",
         ));
     }
     Ok(())

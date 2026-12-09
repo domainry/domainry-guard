@@ -37,6 +37,57 @@ pub fn prepare_private_directory(path: &Path, label: &str) -> Result<()> {
     }
 }
 
+pub fn prepare_private_database(path: &Path, label: &str) -> Result<()> {
+    require_unix(label)?;
+    let parent_before = validate_parent(path, label)?;
+    validate_private_directory_metadata(&parent_before, label)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            ensure!(
+                !metadata.file_type().is_symlink(),
+                "{label} must not be a symbolic link"
+            );
+            validate_file_metadata(&metadata, label, true)?;
+            let mut options = OpenOptions::new();
+            options.read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+            }
+            let file = options
+                .open(path)
+                .with_context(|| format!("open {label}"))?;
+            let opened = file.metadata()?;
+            validate_file_metadata(&opened, label, true)?;
+            ensure_same_file(&metadata, &opened, label)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options
+                    .mode(0o600)
+                    .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+            }
+            let file = options
+                .open(path)
+                .with_context(|| format!("create {label}"))?;
+            let opened = file.metadata()?;
+            validate_file_metadata(&opened, label, true)?;
+            let created =
+                std::fs::symlink_metadata(path).with_context(|| format!("inspect {label}"))?;
+            validate_file_metadata(&created, label, true)?;
+            ensure_same_file(&opened, &created, label)?;
+        }
+        Err(error) => return Err(error).with_context(|| format!("inspect {label}")),
+    }
+    let parent_after = validate_parent(path, label)?;
+    ensure_same_directory(&parent_before, &parent_after, label)
+}
+
 pub fn read_config_bytes(path: &Path, label: &str, limit: usize) -> Result<Vec<u8>> {
     read_file(path, label, limit, false)
 }
@@ -349,5 +400,31 @@ mod tests {
         symlink(&created, &link).unwrap();
         assert!(prepare_private_directory(&link, "linked directory").is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_database_rejects_links_and_broad_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let directory = private_directory("database");
+        let database = directory.join("guard.db");
+        prepare_private_database(&database, "Guard database").unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&database)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let link = directory.join("linked.db");
+        symlink(&database, &link).unwrap();
+        assert!(prepare_private_database(&link, "Guard database").is_err());
+
+        std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(prepare_private_database(&database, "Guard database").is_err());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

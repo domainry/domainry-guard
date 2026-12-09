@@ -1,3 +1,4 @@
+use crate::database::DatabaseConfig;
 use anyhow::{Context, Result, bail};
 use std::{collections::HashSet, env, net::SocketAddr, path::PathBuf};
 use url::Url;
@@ -8,6 +9,7 @@ const LISTEN_PORT: u16 = 31930;
 pub struct Config {
     pub listen: SocketAddr,
     pub data_dir: PathBuf,
+    pub database: DatabaseConfig,
     pub signing_key_file: PathBuf,
     pub risk_backends_file: Option<PathBuf>,
     pub identity_endpoint: Url,
@@ -24,6 +26,7 @@ impl Config {
     pub fn from_environment() -> Result<Self> {
         let data_dir = optional_path("PRAXIS_LLM_GUARD_DATA_DIR")?.unwrap_or_else(default_data_dir);
         let data_dir = absolute(data_dir)?;
+        let database = DatabaseConfig::from_environment(data_dir.join("guard.db"))?;
         let signing_key_file = absolute(
             optional_path("PRAXIS_LLM_GUARD_SIGNING_KEY_FILE")?
                 .unwrap_or_else(|| data_dir.join("admission-signing.key")),
@@ -54,6 +57,7 @@ impl Config {
         Ok(Self {
             listen,
             data_dir,
+            database,
             signing_key_file,
             risk_backends_file,
             identity_endpoint,

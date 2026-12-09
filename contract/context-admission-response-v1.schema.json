@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domainry.dev/contracts/guard/context-admission-response-v1.schema.json",
+  "title": "Praxis Context Admission Response v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version", "decision_id", "context_id", "source", "context_digest", "allowed",
+    "verdict", "risk_level", "reason_codes", "policy_revision", "detector_release", "decided_at"
+  ],
+  "properties": {
+    "contract_version": { "const": "context-admission-v1" },
+    "decision_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "context_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "source": { "enum": ["tool_result", "web", "knowledge_base", "repository", "attachment"] },
+    "context_digest": { "$ref": "evaluate-conversation-message-response-v1.schema.json#/$defs/digest" },
+    "allowed": { "type": "boolean" },
+    "verdict": { "enum": ["allow", "block", "require_approval", "sanitize", "quarantine"] },
+    "risk_level": { "enum": ["low", "medium", "high", "critical"] },
+    "reason_codes": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" }
+    },
+    "policy_revision": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "detector_release": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "decided_at": { "type": "integer", "minimum": 0 }
+  }
+}

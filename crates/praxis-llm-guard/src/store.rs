@@ -1,13 +1,16 @@
-use crate::contract::{
-    ConversationMessageDecision, HumanReview, SecurityFeedback, SecurityFinding,
+use crate::{
+    contract::{
+        ConversationMessageDecision, EvaluateContextResponse, HumanReview, SecurityFeedback,
+        SecurityFinding,
+    },
+    database::{DatabaseDialect, HostDatabase},
 };
-use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{path::Path, sync::Mutex};
+use sqlx::{Any, AssertSqlSafe, Row, Transaction, any::AnyRow};
 
 pub struct Store {
-    connection: Mutex<Connection>,
+    database: HostDatabase,
 }
 
 #[derive(Debug, Clone)]
@@ -20,6 +23,12 @@ pub struct StoredDecision {
     pub evidence: ConversationMessageDecision,
     pub active_nonce: String,
     pub expires_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredContextDecision {
+    pub fingerprint: String,
+    pub response: EvaluateContextResponse,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +88,13 @@ pub struct StoredRelease<T> {
     pub activated_at: i64,
 }
 
+pub struct ReleaseStateChange<'a> {
+    pub active: bool,
+    pub rollout_percentage: i32,
+    pub actor_id: &'a str,
+    pub occurred_at: i64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MonitoringSnapshot {
     pub decisions: u64,
@@ -88,112 +104,95 @@ pub struct MonitoringSnapshot {
 }
 
 impl Store {
-    pub fn open(path: &Path) -> Result<Self> {
-        if !path.is_absolute() {
-            bail!("Guard database path must be absolute");
-        }
-        let connection = Connection::open(path)
-            .with_context(|| format!("open Guard database {}", path.display()))?;
-        connection
-            .execute_batch(SCHEMA)
-            .context("initialize Guard database")?;
-        Ok(Self {
-            connection: Mutex::new(connection),
-        })
+    pub const fn new(database: HostDatabase) -> Self {
+        Self { database }
     }
 
-    pub fn ready(&self) -> Result<()> {
-        let connection = self
-            .connection
-            .lock()
-            .expect("Guard database mutex poisoned");
-        connection.query_row("SELECT 1", [], |_| Ok(()))?;
-        Ok(())
+    pub async fn ready(&self) -> Result<()> {
+        self.database.ready().await
     }
 
-    pub fn find_decision(
+    pub async fn find_decision(
         &self,
         tenant_id: &str,
         idempotency_key: &str,
     ) -> Result<Option<StoredDecision>> {
-        self.query_decision(
-            "SELECT tenant_id, idempotency_key, request_fingerprint, message_fingerprint, response_json, evidence_json, COALESCE(active_nonce, ''), expires_at FROM guard_decisions WHERE tenant_id = ?1 AND idempotency_key = ?2",
-            params![tenant_id, idempotency_key],
-        )
+        let sql = self.sql(
+            "SELECT tenant_id, idempotency_key, request_fingerprint, message_fingerprint, response_json, evidence_json, COALESCE(active_nonce, ''), expires_at FROM guard_decisions WHERE tenant_id = ? AND idempotency_key = ?",
+        );
+        let row = database(
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(tenant_id)
+                .bind(idempotency_key)
+                .fetch_optional(self.database.pool())
+                .await,
+        )?;
+        row.map(decode_decision).transpose()
     }
 
-    pub fn find_message_decision(
+    pub async fn find_message_decision(
         &self,
         tenant_id: &str,
         session_id: &str,
         message_id: &str,
     ) -> Result<Option<StoredDecision>> {
-        self.query_decision(
-            "SELECT tenant_id, idempotency_key, request_fingerprint, message_fingerprint, response_json, evidence_json, COALESCE(active_nonce, ''), expires_at FROM guard_decisions WHERE tenant_id = ?1 AND session_id = ?2 AND message_id = ?3",
-            params![tenant_id, session_id, message_id],
-        )
+        let sql = self.sql(
+            "SELECT tenant_id, idempotency_key, request_fingerprint, message_fingerprint, response_json, evidence_json, COALESCE(active_nonce, ''), expires_at FROM guard_decisions WHERE tenant_id = ? AND session_id = ? AND message_id = ?",
+        );
+        let row = database(
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(tenant_id)
+                .bind(session_id)
+                .bind(message_id)
+                .fetch_optional(self.database.pool())
+                .await,
+        )?;
+        row.map(decode_decision).transpose()
     }
 
-    fn query_decision<P: rusqlite::Params>(
-        &self,
-        sql: &str,
-        values: P,
-    ) -> Result<Option<StoredDecision>> {
-        let connection = self
-            .connection
-            .lock()
-            .expect("Guard database mutex poisoned");
-        let stored = connection
-            .query_row(sql, values, |row| {
-                let evidence: Vec<u8> = row.get(5)?;
-                let evidence = decode_column(&evidence, 5)?;
-                Ok(StoredDecision {
-                    tenant_id: row.get(0)?,
-                    idempotency_key: row.get(1)?,
-                    request_fingerprint: row.get(2)?,
-                    message_fingerprint: row.get(3)?,
-                    response_json: row.get(4)?,
-                    evidence,
-                    active_nonce: row.get(6)?,
-                    expires_at: row.get(7)?,
-                })
-            })
-            .optional()?;
-        Ok(stored)
-    }
-
-    pub fn save_decision(&self, value: &StoredDecision) -> Result<()> {
-        let evidence = serde_json::to_vec(&value.evidence)?;
-        let mut connection = self
-            .connection
-            .lock()
-            .expect("Guard database mutex poisoned");
-        let transaction = connection.transaction()?;
-        transaction.execute(
-            "INSERT INTO guard_decisions (tenant_id, idempotency_key, session_id, message_id, finding_id, request_fingerprint, message_fingerprint, response_json, evidence_json, active_nonce, expires_at, decided_at) VALUES (?1, ?2, ?3, ?4, NULLIF(?5, ''), ?6, ?7, ?8, ?9, NULLIF(?10, ''), ?11, ?12)",
-            params![
-                value.tenant_id,
-                value.idempotency_key,
-                value.evidence.session_id,
-                value.evidence.message_id,
-                value.evidence.finding_id,
-                value.request_fingerprint,
-                value.message_fingerprint,
-                value.response_json,
-                evidence,
-                value.active_nonce,
-                value.expires_at,
-                value.evidence.decided_at,
-            ],
+    pub async fn save_decision(&self, value: &StoredDecision) -> Result<()> {
+        let response_json = json_bytes_text(&value.response_json)?;
+        let evidence_json = json_text(&value.evidence)?;
+        let finding_id = optional_text(&value.evidence.finding_id);
+        let active_nonce = optional_text(&value.active_nonce);
+        let mut transaction = database(self.database.pool().begin().await)?;
+        let sql = self.sql(
+            "INSERT INTO guard_decisions (tenant_id, idempotency_key, decision_id, session_id, message_id, finding_id, request_fingerprint, message_fingerprint, response_json, evidence_json, active_nonce, expires_at, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        );
+        database(
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(&value.tenant_id)
+                .bind(&value.idempotency_key)
+                .bind(&value.evidence.decision_id)
+                .bind(&value.evidence.session_id)
+                .bind(&value.evidence.message_id)
+                .bind(finding_id)
+                .bind(&value.request_fingerprint)
+                .bind(&value.message_fingerprint)
+                .bind(response_json)
+                .bind(evidence_json)
+                .bind(active_nonce)
+                .bind(value.expires_at)
+                .bind(value.evidence.decided_at)
+                .execute(&mut *transaction)
+                .await,
         )?;
         if !value.active_nonce.is_empty() {
-            transaction.execute(
-                "INSERT INTO guard_admission_nonces (nonce, decision_id, expires_at) VALUES (?1, ?2, ?3)",
-                params![value.active_nonce, value.evidence.decision_id, value.expires_at],
+            let sql = self.sql(
+                "INSERT INTO guard_admission_nonces (nonce, decision_id, expires_at) VALUES (?, ?, ?)",
+            );
+            database(
+                sqlx::query(AssertSqlSafe(sql))
+                    .bind(&value.active_nonce)
+                    .bind(&value.evidence.decision_id)
+                    .bind(value.expires_at)
+                    .execute(&mut *transaction)
+                    .await,
             )?;
         }
         append_audit(
-            &transaction,
+            &mut transaction,
+            self.database.dialect(),
             AuditEvent {
                 tenant_id: &value.tenant_id,
                 actor_id: "guard",
@@ -208,12 +207,92 @@ impl Store {
                 }),
                 occurred_at: value.evidence.decided_at,
             },
-        )?;
-        transaction.commit()?;
-        Ok(())
+        )
+        .await?;
+        database(transaction.commit().await)
     }
 
-    pub fn replace_decision_response(
+    pub async fn context_decision(
+        &self,
+        tenant_id: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<StoredContextDecision>> {
+        let sql = self.sql(
+            "SELECT request_fingerprint, response_json FROM guard_context_decisions WHERE tenant_id = ? AND idempotency_key = ?",
+        );
+        let row = database(
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(tenant_id)
+                .bind(idempotency_key)
+                .fetch_optional(self.database.pool())
+                .await,
+        )?;
+        row.map(|row| {
+            let fingerprint: String = column(&row, 0)?;
+            let response: String = column(&row, 1)?;
+            Ok(StoredContextDecision {
+                fingerprint,
+                response: json_decode(&response)?,
+            })
+        })
+        .transpose()
+    }
+
+    pub async fn save_context_decision(
+        &self,
+        tenant_id: &str,
+        idempotency_key: &str,
+        fingerprint: &str,
+        response: &EvaluateContextResponse,
+    ) -> Result<()> {
+        let response_json = json_text(response)?;
+        let source = enum_text(response.source)?;
+        let verdict = enum_text(response.verdict)?;
+        let risk_level = enum_text(response.risk_level)?;
+        let mut transaction = database(self.database.pool().begin().await)?;
+        let sql = self.sql(
+            "INSERT INTO guard_context_decisions (decision_id, tenant_id, idempotency_key, request_fingerprint, context_id, source, context_digest, verdict, risk_level, response_json, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        );
+        database(
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(&response.decision_id)
+                .bind(tenant_id)
+                .bind(idempotency_key)
+                .bind(fingerprint)
+                .bind(&response.context_id)
+                .bind(source)
+                .bind(&response.context_digest)
+                .bind(verdict)
+                .bind(risk_level)
+                .bind(response_json)
+                .bind(response.decided_at)
+                .execute(&mut *transaction)
+                .await,
+        )?;
+        append_audit(
+            &mut transaction,
+            self.database.dialect(),
+            AuditEvent {
+                tenant_id,
+                actor_id: "guard",
+                action: "context.decision_created",
+                resource_type: "context_admission_decision",
+                resource_id: &response.decision_id,
+                details: serde_json::json!({
+                    "source": response.source,
+                    "verdict": response.verdict,
+                    "risk_level": response.risk_level,
+                    "policy_revision": response.policy_revision,
+                    "detector_release": response.detector_release,
+                }),
+                occurred_at: response.decided_at,
+            },
+        )
+        .await?;
+        database(transaction.commit().await)
+    }
+
+    pub async fn replace_decision_response(
         &self,
         stored: &StoredDecision,
         response_json: &[u8],
@@ -222,56 +301,76 @@ impl Store {
         issued_at: i64,
         expires_at: i64,
     ) -> Result<bool> {
-        let evidence_json = serde_json::to_vec(evidence)?;
-        let mut connection = self
-            .connection
-            .lock()
-            .expect("Guard database mutex poisoned");
-        let transaction = connection.transaction()?;
+        let next_response = json_bytes_text(response_json)?;
+        let previous_response = json_bytes_text(&stored.response_json)?;
+        let evidence_json = json_text(evidence)?;
+        let mut transaction = database(self.database.pool().begin().await)?;
         if !stored.active_nonce.is_empty() {
-            let consumed_at: Option<i64> = transaction
-                .query_row(
-                    "SELECT consumed_at FROM guard_admission_nonces WHERE nonce = ?1",
-                    params![stored.active_nonce],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .flatten();
+            let sql = self.sql(
+                "SELECT consumed_at FROM guard_admission_nonces WHERE nonce = ? AND decision_id = ?",
+            );
+            let consumed_at: Option<i64> = database(
+                sqlx::query_scalar(AssertSqlSafe(sql))
+                    .bind(&stored.active_nonce)
+                    .bind(&stored.evidence.decision_id)
+                    .fetch_optional(&mut *transaction)
+                    .await,
+            )?
+            .flatten();
             if consumed_at.is_some() {
+                database(transaction.rollback().await)?;
                 return Ok(false);
             }
         }
-        let updated = transaction.execute(
-            "UPDATE guard_decisions SET response_json = ?1, evidence_json = ?2, active_nonce = ?3, expires_at = ?4 WHERE tenant_id = ?5 AND idempotency_key = ?6 AND request_fingerprint = ?7 AND response_json = ?8",
-            params![
-                response_json,
-                evidence_json,
-                nonce,
-                expires_at,
-                stored.tenant_id,
-                stored.idempotency_key,
-                stored.request_fingerprint,
-                stored.response_json,
-            ],
-        )?;
+        let sql = self.sql(
+            "UPDATE guard_decisions SET response_json = ?, evidence_json = ?, active_nonce = ?, expires_at = ? WHERE tenant_id = ? AND idempotency_key = ? AND request_fingerprint = ? AND response_json = ?",
+        );
+        let updated = database(
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(next_response)
+                .bind(evidence_json)
+                .bind(nonce)
+                .bind(expires_at)
+                .bind(&stored.tenant_id)
+                .bind(&stored.idempotency_key)
+                .bind(&stored.request_fingerprint)
+                .bind(previous_response)
+                .execute(&mut *transaction)
+                .await,
+        )?
+        .rows_affected();
         if updated != 1 {
+            database(transaction.rollback().await)?;
             return Ok(false);
         }
         if !stored.active_nonce.is_empty() {
-            transaction.execute(
-                "UPDATE guard_admission_nonces SET revoked_at = ?1 WHERE nonce = ?2 AND consumed_at IS NULL AND revoked_at IS NULL",
-                params![issued_at, stored.active_nonce],
+            let sql = self.sql(
+                "UPDATE guard_admission_nonces SET revoked_at = ? WHERE nonce = ? AND consumed_at IS NULL AND revoked_at IS NULL",
+            );
+            database(
+                sqlx::query(AssertSqlSafe(sql))
+                    .bind(issued_at)
+                    .bind(&stored.active_nonce)
+                    .execute(&mut *transaction)
+                    .await,
             )?;
         }
-        transaction.execute(
-            "INSERT INTO guard_admission_nonces (nonce, decision_id, expires_at) VALUES (?1, ?2, ?3)",
-            params![nonce, evidence.decision_id, expires_at],
+        let sql = self.sql(
+            "INSERT INTO guard_admission_nonces (nonce, decision_id, expires_at) VALUES (?, ?, ?)",
+        );
+        database(
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(nonce)
+                .bind(&evidence.decision_id)
+                .bind(expires_at)
+                .execute(&mut *transaction)
+                .await,
         )?;
-        transaction.commit()?;
+        database(transaction.commit().await)?;
         Ok(true)
     }
 
-    pub fn consume_admission(
+    pub async fn consume_admission(
         &self,
         nonce: &str,
         decision_id: &str,
@@ -279,93 +378,103 @@ impl Store {
         expires_at: i64,
         consumed_at: i64,
     ) -> Result<(ConsumptionStatus, i64)> {
-        let mut connection = self
-            .connection
-            .lock()
-            .expect("Guard database mutex poisoned");
-        let transaction = connection.transaction()?;
-        let stored = transaction
-            .query_row(
-                "SELECT decision_id, expires_at, consumption_id, consumed_at, revoked_at FROM guard_admission_nonces WHERE nonce = ?1",
-                params![nonce],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, Option<i64>>(3)?, row.get::<_, Option<i64>>(4)?)),
-            )
-            .optional()?;
-        let Some((
-            stored_decision,
-            stored_expiry,
-            stored_consumption,
-            stored_consumed_at,
-            revoked_at,
-        )) = stored
-        else {
+        let mut transaction = database(self.database.pool().begin().await)?;
+        let sql = self.sql(
+            "UPDATE guard_admission_nonces SET consumption_id = ?, consumed_at = ? WHERE nonce = ? AND decision_id = ? AND expires_at = ? AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?",
+        );
+        let updated = database(
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(consumption_id)
+                .bind(consumed_at)
+                .bind(nonce)
+                .bind(decision_id)
+                .bind(expires_at)
+                .bind(consumed_at)
+                .execute(&mut *transaction)
+                .await,
+        )?
+        .rows_affected();
+        if updated == 1 {
+            database(transaction.commit().await)?;
+            return Ok((ConsumptionStatus::Consumed, consumed_at));
+        }
+        let sql = self.sql(
+            "SELECT decision_id, expires_at, consumption_id, consumed_at, revoked_at FROM guard_admission_nonces WHERE nonce = ?",
+        );
+        let row = database(
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(nonce)
+                .fetch_optional(&mut *transaction)
+                .await,
+        )?;
+        database(transaction.rollback().await)?;
+        let Some(row) = row else {
             return Ok((ConsumptionStatus::NotFound, 0));
         };
+        let stored_decision: String = column(&row, 0)?;
+        let stored_expiry: i64 = column(&row, 1)?;
+        let stored_consumption: Option<String> = column(&row, 2)?;
+        let stored_consumed_at: Option<i64> = column(&row, 3)?;
+        let revoked_at: Option<i64> = column(&row, 4)?;
         if stored_decision != decision_id || stored_expiry != expires_at {
             return Ok((ConsumptionStatus::NotFound, 0));
         }
         if revoked_at.is_some() {
             return Ok((ConsumptionStatus::Revoked, 0));
         }
-        if let Some(stored_consumed_at) = stored_consumed_at {
+        if let Some(value) = stored_consumed_at {
             if stored_consumption.as_deref() == Some(consumption_id) {
-                return Ok((ConsumptionStatus::Consumed, stored_consumed_at));
+                return Ok((ConsumptionStatus::Consumed, value));
             }
             return Ok((ConsumptionStatus::AlreadyUsed, 0));
         }
         if stored_expiry <= consumed_at {
             return Ok((ConsumptionStatus::Expired, 0));
         }
-        let updated = transaction.execute(
-            "UPDATE guard_admission_nonces SET consumption_id = ?1, consumed_at = ?2 WHERE nonce = ?3 AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?2",
-            params![consumption_id, consumed_at, nonce],
+        Ok((ConsumptionStatus::AlreadyUsed, 0))
+    }
+
+    pub async fn decision(
+        &self,
+        tenant_id: &str,
+        decision_id: &str,
+    ) -> Result<Option<ConversationMessageDecision>> {
+        let sql = self.sql(
+            "SELECT evidence_json FROM guard_decisions WHERE tenant_id = ? AND decision_id = ?",
+        );
+        let payload: Option<String> = database(
+            sqlx::query_scalar(AssertSqlSafe(sql))
+                .bind(tenant_id)
+                .bind(decision_id)
+                .fetch_optional(self.database.pool())
+                .await,
         )?;
-        if updated != 1 {
-            return Ok((ConsumptionStatus::AlreadyUsed, 0));
-        }
-        transaction.commit()?;
-        Ok((ConsumptionStatus::Consumed, consumed_at))
+        payload.map(|value| json_decode(&value)).transpose()
     }
 
-    pub fn decision(&self, decision_id: &str) -> Result<Option<ConversationMessageDecision>> {
-        let connection = self
-            .connection
-            .lock()
-            .expect("Guard database mutex poisoned");
-        let payload: Option<Vec<u8>> = connection
-            .query_row(
-                "SELECT evidence_json FROM guard_decisions WHERE json_extract(evidence_json, '$.decision_id') = ?1",
-                params![decision_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        payload
-            .map(|value| serde_json::from_slice(&value).map_err(Into::into))
-            .transpose()
-    }
-
-    pub fn finding(&self, finding_id: &str) -> Result<Option<SecurityFinding>> {
-        let connection = self
-            .connection
-            .lock()
-            .expect("Guard database mutex poisoned");
-        let payload: Option<Vec<u8>> = connection
-            .query_row(
-                "SELECT evidence_json FROM guard_decisions WHERE finding_id = ?1",
-                params![finding_id],
-                |row| row.get(0),
-            )
-            .optional()?;
+    pub async fn finding(
+        &self,
+        tenant_id: &str,
+        finding_id: &str,
+    ) -> Result<Option<SecurityFinding>> {
+        let sql = self.sql(
+            "SELECT evidence_json FROM guard_decisions WHERE tenant_id = ? AND finding_id = ?",
+        );
+        let payload: Option<String> = database(
+            sqlx::query_scalar(AssertSqlSafe(sql))
+                .bind(tenant_id)
+                .bind(finding_id)
+                .fetch_optional(self.database.pool())
+                .await,
+        )?;
         payload
             .map(|value| {
-                serde_json::from_slice::<ConversationMessageDecision>(&value)
-                    .map(finding_from_decision)
-                    .map_err(Into::into)
+                json_decode::<ConversationMessageDecision>(&value).map(finding_from_decision)
             })
             .transpose()
     }
 
-    pub fn list_findings(
+    pub async fn list_findings(
         &self,
         tenant_id: &str,
         status: FindingStatus,
@@ -376,114 +485,117 @@ impl Store {
             FindingStatus::Pending => "review.review_id IS NULL",
             FindingStatus::Reviewed => "review.review_id IS NOT NULL",
         };
-        let connection = self
-            .connection
-            .lock()
-            .expect("Guard database mutex poisoned");
-        let total: i64 = connection.query_row(
-            &format!("SELECT COUNT(*) FROM guard_decisions AS decision LEFT JOIN guard_reviews AS review ON review.finding_id = decision.finding_id WHERE decision.tenant_id = ?1 AND decision.finding_id IS NOT NULL AND {status_sql}"),
-            params![tenant_id],
-            |row| row.get(0),
+        let count_sql = self.sql(&format!(
+            "SELECT COUNT(*) FROM guard_decisions AS decision LEFT JOIN guard_reviews AS review ON review.tenant_id = decision.tenant_id AND review.finding_id = decision.finding_id WHERE decision.tenant_id = ? AND decision.finding_id IS NOT NULL AND {status_sql}"
+        ));
+        let total: i64 = database(
+            sqlx::query_scalar(AssertSqlSafe(count_sql))
+                .bind(tenant_id)
+                .fetch_one(self.database.pool())
+                .await,
         )?;
-        let total = usize::try_from(total)?;
-        let limit = i64::try_from(limit)?;
-        let mut statement = connection.prepare(&format!(
-            "SELECT decision.evidence_json, COALESCE(review.review_id, ''), COALESCE(review.outcome, ''), COALESCE(review.reason, ''), COALESCE(review.reviewed_at, 0) FROM guard_decisions AS decision LEFT JOIN guard_reviews AS review ON review.finding_id = decision.finding_id WHERE decision.tenant_id = ?1 AND decision.finding_id IS NOT NULL AND {status_sql} ORDER BY decision.decided_at DESC LIMIT ?2"
-        ))?;
-        let rows = statement.query_map(params![tenant_id, limit], |row| {
-            Ok((
-                row.get::<_, Vec<u8>>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-            ))
-        })?;
-        let mut items = Vec::new();
+        let items_sql = self.sql(&format!(
+            "SELECT decision.evidence_json, COALESCE(review.review_id, ''), COALESCE(review.outcome, ''), COALESCE(review.reason, ''), COALESCE(review.reviewed_at, 0) FROM guard_decisions AS decision LEFT JOIN guard_reviews AS review ON review.tenant_id = decision.tenant_id AND review.finding_id = decision.finding_id WHERE decision.tenant_id = ? AND decision.finding_id IS NOT NULL AND {status_sql} ORDER BY decision.decided_at DESC LIMIT ?"
+        ));
+        let rows = database(
+            sqlx::query(AssertSqlSafe(items_sql))
+                .bind(tenant_id)
+                .bind(i64::try_from(limit)?)
+                .fetch_all(self.database.pool())
+                .await,
+        )?;
+        let mut items = Vec::with_capacity(rows.len());
         for row in rows {
-            let (evidence, review_id, review_outcome, review_reason, reviewed_at) = row?;
-            let evidence: ConversationMessageDecision = serde_json::from_slice(&evidence)?;
+            let evidence: String = column(&row, 0)?;
+            let review_id: String = column(&row, 1)?;
             items.push(FindingListItem {
-                finding: finding_from_decision(evidence),
+                finding: finding_from_decision(json_decode(&evidence)?),
                 review_status: if review_id.is_empty() {
                     "pending"
                 } else {
                     "reviewed"
                 },
                 review_id,
-                review_outcome,
-                review_reason,
-                reviewed_at,
+                review_outcome: column(&row, 2)?,
+                review_reason: column(&row, 3)?,
+                reviewed_at: column(&row, 4)?,
             });
         }
-        Ok(FindingList { total, items })
+        Ok(FindingList {
+            total: usize::try_from(total)?,
+            items,
+        })
     }
 
-    pub fn review_by_finding(&self, finding_id: &str) -> Result<Option<StoredReview>> {
-        self.query_review("finding_id", finding_id)
+    pub async fn review_by_finding(
+        &self,
+        tenant_id: &str,
+        finding_id: &str,
+    ) -> Result<Option<StoredReview>> {
+        let sql = self.sql(
+            "SELECT request_fingerprint, response_json FROM guard_reviews WHERE tenant_id = ? AND finding_id = ?",
+        );
+        let row = database(
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(tenant_id)
+                .bind(finding_id)
+                .fetch_optional(self.database.pool())
+                .await,
+        )?;
+        decode_stored_review(row)
     }
 
-    pub fn review_by_idempotency(
+    pub async fn review_by_idempotency(
         &self,
         tenant_id: &str,
         idempotency_key: &str,
     ) -> Result<Option<StoredReview>> {
-        let connection = self
-            .connection
-            .lock()
-            .expect("Guard database mutex poisoned");
-        let row = connection
-            .query_row(
-                "SELECT request_fingerprint, response_json FROM guard_reviews WHERE tenant_id = ?1 AND idempotency_key = ?2",
-                params![tenant_id, idempotency_key],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
-            )
-            .optional()?;
+        let sql = self.sql(
+            "SELECT request_fingerprint, response_json FROM guard_reviews WHERE tenant_id = ? AND idempotency_key = ?",
+        );
+        let row = database(
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(tenant_id)
+                .bind(idempotency_key)
+                .fetch_optional(self.database.pool())
+                .await,
+        )?;
         decode_stored_review(row)
     }
 
-    fn query_review(&self, field: &str, value: &str) -> Result<Option<StoredReview>> {
-        let connection = self
-            .connection
-            .lock()
-            .expect("Guard database mutex poisoned");
-        let row = connection
-            .query_row(
-                &format!("SELECT request_fingerprint, response_json FROM guard_reviews WHERE {field} = ?1"),
-                params![value],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
-            )
-            .optional()?;
-        decode_stored_review(row)
-    }
-
-    pub fn save_review(
+    pub async fn save_review(
         &self,
         tenant_id: &str,
         idempotency_key: &str,
         fingerprint: &str,
         review: &HumanReview,
     ) -> Result<()> {
-        let response = serde_json::to_vec(review)?;
-        let outcome = serde_json::to_value(review.outcome)?
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        let reason = serde_json::to_value(review.reason)?
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        let mut connection = self
-            .connection
-            .lock()
-            .expect("Guard database mutex poisoned");
-        let transaction = connection.transaction()?;
-        transaction.execute(
-            "INSERT INTO guard_reviews (review_id, tenant_id, idempotency_key, request_fingerprint, finding_id, decision_id, outcome, reason, actor_id, response_json, reviewed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![review.review_id, tenant_id, idempotency_key, fingerprint, review.finding_id, review.decision_id, outcome, reason, review.actor_id, response, review.reviewed_at],
+        let response = json_text(review)?;
+        let outcome = enum_text(review.outcome)?;
+        let reason = enum_text(review.reason)?;
+        let mut transaction = database(self.database.pool().begin().await)?;
+        let sql = self.sql(
+            "INSERT INTO guard_reviews (review_id, tenant_id, idempotency_key, request_fingerprint, finding_id, decision_id, outcome, reason, actor_id, response_json, reviewed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        );
+        database(
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(&review.review_id)
+                .bind(tenant_id)
+                .bind(idempotency_key)
+                .bind(fingerprint)
+                .bind(&review.finding_id)
+                .bind(&review.decision_id)
+                .bind(&outcome)
+                .bind(&reason)
+                .bind(&review.actor_id)
+                .bind(response)
+                .bind(review.reviewed_at)
+                .execute(&mut *transaction)
+                .await,
         )?;
         append_audit(
-            &transaction,
+            &mut transaction,
+            self.database.dialect(),
             AuditEvent {
                 tenant_id,
                 actor_id: &review.actor_id,
@@ -493,59 +605,66 @@ impl Store {
                 details: serde_json::json!({"outcome": outcome, "reason": reason}),
                 occurred_at: review.reviewed_at,
             },
-        )?;
-        transaction.commit()?;
-        Ok(())
+        )
+        .await?;
+        database(transaction.commit().await)
     }
 
-    pub fn feedback_by_idempotency(
+    pub async fn feedback_by_idempotency(
         &self,
         tenant_id: &str,
         idempotency_key: &str,
     ) -> Result<Option<StoredFeedback>> {
-        let connection = self
-            .connection
-            .lock()
-            .expect("Guard database mutex poisoned");
-        let row = connection
-            .query_row(
-                "SELECT request_fingerprint, response_json FROM guard_feedback WHERE tenant_id = ?1 AND idempotency_key = ?2",
-                params![tenant_id, idempotency_key],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
-            )
-            .optional()?;
-        row.map(|(fingerprint, response)| {
+        let sql = self.sql(
+            "SELECT request_fingerprint, response_json FROM guard_feedback WHERE tenant_id = ? AND idempotency_key = ?",
+        );
+        let row = database(
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(tenant_id)
+                .bind(idempotency_key)
+                .fetch_optional(self.database.pool())
+                .await,
+        )?;
+        row.map(|row| {
+            let response: String = column(&row, 1)?;
             Ok(StoredFeedback {
-                fingerprint,
-                response: serde_json::from_slice(&response)?,
+                fingerprint: column(&row, 0)?,
+                response: json_decode(&response)?,
             })
         })
         .transpose()
     }
 
-    pub fn save_feedback(
+    pub async fn save_feedback(
         &self,
         tenant_id: &str,
         idempotency_key: &str,
         fingerprint: &str,
         feedback: &SecurityFeedback,
     ) -> Result<()> {
-        let response = serde_json::to_vec(feedback)?;
-        let kind = serde_json::to_value(feedback.kind)?
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        let mut connection = self
-            .connection
-            .lock()
-            .expect("Guard database mutex poisoned");
-        let transaction = connection.transaction()?;
-        transaction.execute(
-            "INSERT INTO guard_feedback (feedback_id, tenant_id, idempotency_key, request_fingerprint, decision_id, kind, actor_id, response_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![feedback.feedback_id, tenant_id, idempotency_key, fingerprint, feedback.decision_id, kind, feedback.actor_id, response, feedback.created_at],
+        let response = json_text(feedback)?;
+        let kind = enum_text(feedback.kind)?;
+        let mut transaction = database(self.database.pool().begin().await)?;
+        let sql = self.sql(
+            "INSERT INTO guard_feedback (feedback_id, tenant_id, idempotency_key, request_fingerprint, decision_id, kind, actor_id, response_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        );
+        database(
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(&feedback.feedback_id)
+                .bind(tenant_id)
+                .bind(idempotency_key)
+                .bind(fingerprint)
+                .bind(&feedback.decision_id)
+                .bind(&kind)
+                .bind(&feedback.actor_id)
+                .bind(response)
+                .bind(feedback.created_at)
+                .execute(&mut *transaction)
+                .await,
         )?;
         append_audit(
-            &transaction,
+            &mut transaction,
+            self.database.dialect(),
             AuditEvent {
                 tenant_id,
                 actor_id: &feedback.actor_id,
@@ -555,12 +674,12 @@ impl Store {
                 details: serde_json::json!({"kind": kind}),
                 occurred_at: feedback.created_at,
             },
-        )?;
-        transaction.commit()?;
-        Ok(())
+        )
+        .await?;
+        database(transaction.commit().await)
     }
 
-    pub fn insert_release<T: Serialize>(
+    pub async fn insert_release<T: Serialize>(
         &self,
         kind: &str,
         release_id: &str,
@@ -570,19 +689,24 @@ impl Store {
         created_at: i64,
     ) -> Result<()> {
         let table = release_table(kind)?;
-        let payload = serde_json::to_vec(payload)?;
-        let mut connection = self
-            .connection
-            .lock()
-            .expect("Guard database mutex poisoned");
-        let transaction = connection.transaction()?;
-        transaction.execute(
-            &format!("INSERT INTO {table} (release_id, tenant_id, payload_json, created_at) VALUES (?1, ?2, ?3, ?4)"),
-            params![release_id, tenant_id, payload, created_at],
+        let payload = json_text(payload)?;
+        let mut transaction = database(self.database.pool().begin().await)?;
+        let sql = self.sql(&format!(
+            "INSERT INTO {table} (release_id, tenant_id, payload_json, created_at) VALUES (?, ?, ?, ?)"
+        ));
+        database(
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(release_id)
+                .bind(tenant_id)
+                .bind(payload)
+                .bind(created_at)
+                .execute(&mut *transaction)
+                .await,
         )?;
         let action = format!("{kind}.created");
         append_audit(
-            &transaction,
+            &mut transaction,
+            self.database.dialect(),
             AuditEvent {
                 tenant_id,
                 actor_id,
@@ -592,136 +716,185 @@ impl Store {
                 details: serde_json::json!({}),
                 occurred_at: created_at,
             },
-        )?;
-        transaction.commit()?;
-        Ok(())
+        )
+        .await?;
+        database(transaction.commit().await)
     }
 
-    pub fn release<T: DeserializeOwned>(
+    pub async fn release<T: DeserializeOwned>(
         &self,
         kind: &str,
         tenant_id: &str,
         release_id: &str,
     ) -> Result<Option<StoredRelease<T>>> {
         let table = release_table(kind)?;
-        let connection = self
-            .connection
-            .lock()
-            .expect("Guard database mutex poisoned");
-        let row = connection
-            .query_row(
-                &format!("SELECT payload_json, active, rollout_percentage, COALESCE(activated_at, 0) FROM {table} WHERE tenant_id = ?1 AND release_id = ?2"),
-                params![tenant_id, release_id],
-                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, bool>(1)?, row.get::<_, i32>(2)?, row.get::<_, i64>(3)?)),
-            )
-            .optional()?;
+        let sql = self.sql(&format!(
+            "SELECT payload_json, active, rollout_percentage, COALESCE(activated_at, 0) FROM {table} WHERE tenant_id = ? AND release_id = ?"
+        ));
+        let row = database(
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(tenant_id)
+                .bind(release_id)
+                .fetch_optional(self.database.pool())
+                .await,
+        )?;
         row.map(decode_release).transpose()
     }
 
-    pub fn list_releases<T: DeserializeOwned>(
+    pub async fn list_releases<T: DeserializeOwned>(
         &self,
         kind: &str,
         tenant_id: &str,
         active_only: bool,
     ) -> Result<Vec<StoredRelease<T>>> {
         let table = release_table(kind)?;
-        let connection = self
-            .connection
-            .lock()
-            .expect("Guard database mutex poisoned");
-        let mut statement = connection.prepare(&format!("SELECT payload_json, active, rollout_percentage, COALESCE(activated_at, 0) FROM {table} WHERE tenant_id = ?1 AND (?2 = 0 OR active = 1) ORDER BY created_at DESC"))?;
-        let rows = statement.query_map(params![tenant_id, active_only], |row| {
-            Ok((
-                row.get::<_, Vec<u8>>(0)?,
-                row.get::<_, bool>(1)?,
-                row.get::<_, i32>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })?;
-        let mut releases = Vec::new();
-        for row in rows {
-            releases.push(decode_release(row?)?);
-        }
-        Ok(releases)
+        let sql = self.sql(&format!(
+            "SELECT payload_json, active, rollout_percentage, COALESCE(activated_at, 0) FROM {table} WHERE tenant_id = ? AND (? = 0 OR active = 1) ORDER BY created_at DESC"
+        ));
+        let rows = database(
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(tenant_id)
+                .bind(if active_only { 1_i64 } else { 0_i64 })
+                .fetch_all(self.database.pool())
+                .await,
+        )?;
+        rows.into_iter().map(decode_release).collect()
     }
 
-    pub fn set_release_active<T: DeserializeOwned>(
+    pub async fn set_release_active<T: DeserializeOwned>(
         &self,
         kind: &str,
         tenant_id: &str,
         release_id: &str,
-        active: bool,
-        rollout_percentage: i32,
-        actor_id: &str,
-        occurred_at: i64,
+        change: ReleaseStateChange<'_>,
     ) -> Result<Option<StoredRelease<T>>> {
         let table = release_table(kind)?;
-        let mut connection = self
-            .connection
-            .lock()
-            .expect("Guard database mutex poisoned");
-        let transaction = connection.transaction()?;
-        let updated = transaction.execute(
-            &format!("UPDATE {table} SET active = ?1, rollout_percentage = ?2, activated_at = CASE WHEN ?1 = 1 THEN ?3 ELSE NULL END WHERE tenant_id = ?4 AND release_id = ?5"),
-            params![active, rollout_percentage, occurred_at, tenant_id, release_id],
-        )?;
+        let active_value = if change.active { 1_i64 } else { 0_i64 };
+        let activated_at = change.active.then_some(change.occurred_at);
+        let mut transaction = database(self.database.pool().begin().await)?;
+        let sql = self.sql(&format!(
+            "UPDATE {table} SET active = ?, rollout_percentage = ?, activated_at = ? WHERE tenant_id = ? AND release_id = ?"
+        ));
+        let updated = database(
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(active_value)
+                .bind(i64::from(change.rollout_percentage))
+                .bind(activated_at)
+                .bind(tenant_id)
+                .bind(release_id)
+                .execute(&mut *transaction)
+                .await,
+        )?
+        .rows_affected();
         if updated == 0 {
+            database(transaction.rollback().await)?;
             return Ok(None);
         }
-        let payload: Vec<u8> = transaction.query_row(
-            &format!("SELECT payload_json FROM {table} WHERE tenant_id = ?1 AND release_id = ?2"),
-            params![tenant_id, release_id],
-            |row| row.get(0),
+        let sql = self.sql(&format!(
+            "SELECT payload_json FROM {table} WHERE tenant_id = ? AND release_id = ?"
+        ));
+        let payload: String = database(
+            sqlx::query_scalar(AssertSqlSafe(sql))
+                .bind(tenant_id)
+                .bind(release_id)
+                .fetch_one(&mut *transaction)
+                .await,
         )?;
-        let action = if active {
+        let action = if change.active {
             format!("{kind}.activated")
         } else {
             format!("{kind}.deactivated")
         };
         append_audit(
-            &transaction,
+            &mut transaction,
+            self.database.dialect(),
             AuditEvent {
                 tenant_id,
-                actor_id,
+                actor_id: change.actor_id,
                 action: &action,
                 resource_type: kind,
                 resource_id: release_id,
-                details: serde_json::json!({"rollout_percentage": rollout_percentage}),
-                occurred_at,
+                details: serde_json::json!({"rollout_percentage": change.rollout_percentage}),
+                occurred_at: change.occurred_at,
             },
-        )?;
-        transaction.commit()?;
+        )
+        .await?;
+        database(transaction.commit().await)?;
         Ok(Some(StoredRelease {
-            payload: serde_json::from_slice(&payload)?,
-            active,
-            rollout_percentage,
-            activated_at: if active { occurred_at } else { 0 },
+            payload: json_decode(&payload)?,
+            active: change.active,
+            rollout_percentage: change.rollout_percentage,
+            activated_at: activated_at.unwrap_or_default(),
         }))
     }
 
-    pub fn monitoring_snapshot(&self) -> Result<MonitoringSnapshot> {
-        let connection = self
-            .connection
-            .lock()
-            .expect("Guard database mutex poisoned");
-        let pending_findings: i64 = connection.query_row("SELECT COUNT(*) FROM guard_decisions AS decision LEFT JOIN guard_reviews AS review ON review.finding_id = decision.finding_id WHERE decision.finding_id IS NOT NULL AND review.review_id IS NULL", [], |row| row.get(0))?;
+    pub async fn monitoring_snapshot(&self) -> Result<MonitoringSnapshot> {
+        let pending_findings: i64 = database(
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM guard_decisions AS decision LEFT JOIN guard_reviews AS review ON review.tenant_id = decision.tenant_id AND review.finding_id = decision.finding_id WHERE decision.finding_id IS NOT NULL AND review.review_id IS NULL",
+            )
+            .fetch_one(self.database.pool())
+            .await,
+        )?;
         Ok(MonitoringSnapshot {
-            decisions: count(&connection, "guard_decisions")?,
+            decisions: self.count("guard_decisions").await?,
             pending_findings: u64::try_from(pending_findings)?,
-            reviews: count(&connection, "guard_reviews")?,
-            feedback: count(&connection, "guard_feedback")?,
+            reviews: self.count("guard_reviews").await?,
+            feedback: self.count("guard_feedback").await?,
         })
+    }
+
+    async fn count(&self, table: &str) -> Result<u64> {
+        let table = count_table(table)?;
+        let count: i64 = database(
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .fetch_one(self.database.pool())
+                .await,
+        )?;
+        Ok(u64::try_from(count)?)
+    }
+
+    fn sql(&self, sql: &str) -> String {
+        self.database.dialect().render(sql)
     }
 }
 
-fn decode_stored_review(row: Option<(String, Vec<u8>)>) -> Result<Option<StoredReview>> {
-    row.map(|(fingerprint, response)| {
+fn decode_decision(row: AnyRow) -> Result<StoredDecision> {
+    let response_json: String = column(&row, 4)?;
+    let evidence_json: String = column(&row, 5)?;
+    Ok(StoredDecision {
+        tenant_id: column(&row, 0)?,
+        idempotency_key: column(&row, 1)?,
+        request_fingerprint: column(&row, 2)?,
+        message_fingerprint: column(&row, 3)?,
+        response_json: response_json.into_bytes(),
+        evidence: json_decode(&evidence_json)?,
+        active_nonce: column(&row, 6)?,
+        expires_at: column(&row, 7)?,
+    })
+}
+
+fn decode_stored_review(row: Option<AnyRow>) -> Result<Option<StoredReview>> {
+    row.map(|row| {
+        let response: String = column(&row, 1)?;
         Ok(StoredReview {
-            fingerprint,
-            response: serde_json::from_slice(&response)?,
+            fingerprint: column(&row, 0)?,
+            response: json_decode(&response)?,
         })
     })
     .transpose()
+}
+
+fn decode_release<T: DeserializeOwned>(row: AnyRow) -> Result<StoredRelease<T>> {
+    let payload: String = column(&row, 0)?;
+    let active: i64 = column(&row, 1)?;
+    let rollout_percentage: i64 = column(&row, 2)?;
+    Ok(StoredRelease {
+        payload: json_decode(&payload)?,
+        active: active == 1,
+        rollout_percentage: i32::try_from(rollout_percentage)?,
+        activated_at: column(&row, 3)?,
+    })
 }
 
 fn finding_from_decision(decision: ConversationMessageDecision) -> SecurityFinding {
@@ -762,15 +935,13 @@ fn release_table(kind: &str) -> Result<&'static str> {
     }
 }
 
-fn decode_release<T: DeserializeOwned>(
-    (payload, active, rollout_percentage, activated_at): (Vec<u8>, bool, i32, i64),
-) -> Result<StoredRelease<T>> {
-    Ok(StoredRelease {
-        payload: serde_json::from_slice(&payload)?,
-        active,
-        rollout_percentage,
-        activated_at,
-    })
+fn count_table(table: &str) -> Result<&'static str> {
+    match table {
+        "guard_decisions" => Ok("guard_decisions"),
+        "guard_reviews" => Ok("guard_reviews"),
+        "guard_feedback" => Ok("guard_feedback"),
+        _ => bail!("unknown Guard count table"),
+    }
 }
 
 struct AuditEvent<'a> {
@@ -783,10 +954,26 @@ struct AuditEvent<'a> {
     occurred_at: i64,
 }
 
-fn append_audit(transaction: &rusqlite::Transaction<'_>, event: AuditEvent<'_>) -> Result<()> {
-    transaction.execute(
-        "INSERT INTO guard_audit_events (event_id, tenant_id, actor_id, action, resource_type, resource_id, details_json, occurred_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![new_id("audit")?, event.tenant_id, event.actor_id, event.action, event.resource_type, event.resource_id, serde_json::to_vec(&event.details)?, event.occurred_at],
+async fn append_audit(
+    transaction: &mut Transaction<'_, Any>,
+    dialect: DatabaseDialect,
+    event: AuditEvent<'_>,
+) -> Result<()> {
+    let sql = dialect.render(
+        "INSERT INTO guard_audit_events (event_id, tenant_id, actor_id, action, resource_type, resource_id, details_json, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    );
+    database(
+        sqlx::query(AssertSqlSafe(sql))
+            .bind(new_id("audit")?)
+            .bind(event.tenant_id)
+            .bind(event.actor_id)
+            .bind(event.action)
+            .bind(event.resource_type)
+            .bind(event.resource_id)
+            .bind(json_text(&event.details)?)
+            .bind(event.occurred_at)
+            .execute(&mut **transaction)
+            .await,
     )?;
     Ok(())
 }
@@ -797,127 +984,65 @@ fn new_id(prefix: &str) -> Result<String> {
     Ok(format!("{prefix}_{}", hex::encode(bytes)))
 }
 
-fn count(connection: &Connection, table: &str) -> Result<u64> {
-    let count: i64 = connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-        row.get(0)
-    })?;
-    Ok(u64::try_from(count)?)
+fn optional_text(value: &str) -> Option<&str> {
+    (!value.is_empty()).then_some(value)
 }
 
-fn decode_column<T: DeserializeOwned>(payload: &[u8], index: usize) -> rusqlite::Result<T> {
-    serde_json::from_slice(payload).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            index,
-            rusqlite::types::Type::Blob,
-            Box::new(error),
-        )
-    })
+fn json_text<T: Serialize>(value: &T) -> Result<String> {
+    serde_json::to_string(value).map_err(Into::into)
+}
+
+fn json_bytes_text(value: &[u8]) -> Result<String> {
+    let value: serde_json::Value = serde_json::from_slice(value)?;
+    json_text(&value)
+}
+
+fn json_decode<T: DeserializeOwned>(value: &str) -> Result<T> {
+    serde_json::from_str(value).map_err(Into::into)
+}
+
+fn enum_text<T: Serialize>(value: T) -> Result<String> {
+    let value = serde_json::to_value(value)?;
+    value
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("Guard enum serialization is invalid"))
+}
+
+fn column<T>(row: &AnyRow, index: usize) -> Result<T>
+where
+    T: for<'decode> sqlx::Decode<'decode, Any> + sqlx::Type<Any>,
+{
+    database(row.try_get(index))
+}
+
+fn database<T, E>(result: std::result::Result<T, E>) -> Result<T>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    result.map_err(|_| anyhow!("Guard database operation failed"))
 }
 
 const fn is_zero(value: &i64) -> bool {
     *value == 0
 }
 
-const SCHEMA: &str = r#"
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 5000;
-CREATE TABLE IF NOT EXISTS guard_decisions (
-  tenant_id TEXT NOT NULL,
-  idempotency_key TEXT NOT NULL,
-  session_id TEXT NOT NULL,
-  message_id TEXT NOT NULL,
-  finding_id TEXT UNIQUE,
-  request_fingerprint TEXT NOT NULL,
-  message_fingerprint TEXT NOT NULL,
-  response_json BLOB NOT NULL,
-  evidence_json BLOB NOT NULL,
-  active_nonce TEXT,
-  expires_at INTEGER NOT NULL DEFAULT 0,
-  decided_at INTEGER NOT NULL,
-  PRIMARY KEY (tenant_id, idempotency_key),
-  UNIQUE (tenant_id, session_id, message_id)
-);
-CREATE INDEX IF NOT EXISTS idx_guard_decisions_findings ON guard_decisions (tenant_id, decided_at DESC) WHERE finding_id IS NOT NULL;
-CREATE TABLE IF NOT EXISTS guard_admission_nonces (
-  nonce TEXT PRIMARY KEY,
-  decision_id TEXT NOT NULL,
-  expires_at INTEGER NOT NULL,
-  consumption_id TEXT,
-  consumed_at INTEGER,
-  revoked_at INTEGER
-);
-CREATE INDEX IF NOT EXISTS idx_guard_admission_expiry ON guard_admission_nonces (expires_at);
-CREATE TABLE IF NOT EXISTS guard_reviews (
-  review_id TEXT PRIMARY KEY,
-  tenant_id TEXT NOT NULL,
-  idempotency_key TEXT NOT NULL,
-  request_fingerprint TEXT NOT NULL,
-  finding_id TEXT NOT NULL UNIQUE,
-  decision_id TEXT NOT NULL,
-  outcome TEXT NOT NULL,
-  reason TEXT NOT NULL,
-  actor_id TEXT NOT NULL,
-  response_json BLOB NOT NULL,
-  reviewed_at INTEGER NOT NULL,
-  UNIQUE (tenant_id, idempotency_key)
-);
-CREATE TABLE IF NOT EXISTS guard_feedback (
-  feedback_id TEXT PRIMARY KEY,
-  tenant_id TEXT NOT NULL,
-  idempotency_key TEXT NOT NULL,
-  request_fingerprint TEXT NOT NULL,
-  decision_id TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  actor_id TEXT NOT NULL,
-  response_json BLOB NOT NULL,
-  created_at INTEGER NOT NULL,
-  UNIQUE (tenant_id, idempotency_key)
-);
-CREATE TABLE IF NOT EXISTS guard_policy_releases (
-  release_id TEXT PRIMARY KEY,
-  tenant_id TEXT NOT NULL,
-  payload_json BLOB NOT NULL,
-  active INTEGER NOT NULL DEFAULT 0,
-  rollout_percentage INTEGER NOT NULL DEFAULT 0,
-  activated_at INTEGER,
-  created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_guard_policy_tenant ON guard_policy_releases (tenant_id, active, created_at DESC);
-CREATE TABLE IF NOT EXISTS guard_detector_releases (
-  release_id TEXT PRIMARY KEY,
-  tenant_id TEXT NOT NULL,
-  payload_json BLOB NOT NULL,
-  active INTEGER NOT NULL DEFAULT 0,
-  rollout_percentage INTEGER NOT NULL DEFAULT 0,
-  activated_at INTEGER,
-  created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_guard_detector_tenant ON guard_detector_releases (tenant_id, active, created_at DESC);
-CREATE TABLE IF NOT EXISTS guard_audit_events (
-  event_id TEXT PRIMARY KEY,
-  tenant_id TEXT NOT NULL,
-  actor_id TEXT NOT NULL,
-  action TEXT NOT NULL,
-  resource_type TEXT NOT NULL,
-  resource_id TEXT NOT NULL,
-  details_json BLOB NOT NULL,
-  occurred_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_guard_audit_tenant_time ON guard_audit_events (tenant_id, occurred_at DESC);
-"#;
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::database::{DatabaseConfig, HostDatabase};
+    use serde::Deserialize;
+    use std::{
+        path::PathBuf,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
     struct TestRelease {
         name: String,
     }
 
-    fn test_store(name: &str) -> (std::path::PathBuf, Store) {
+    async fn test_store(name: &str) -> (PathBuf, Store, sqlx::AnyPool) {
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -932,13 +1057,17 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let store = Store::open(&directory.join("guard.db")).unwrap();
-        (directory, store)
+        let database =
+            HostDatabase::open(DatabaseConfig::sqlite_for_test(directory.join("guard.db")))
+                .await
+                .unwrap();
+        let pool = database.pool().clone();
+        (directory, Store::new(database), pool)
     }
 
-    #[test]
-    fn release_read_and_activation_are_tenant_scoped() {
-        let (directory, store) = test_store("release-tenant");
+    #[tokio::test]
+    async fn release_read_and_activation_are_tenant_scoped() {
+        let (directory, store, pool) = test_store("release-tenant").await;
         store
             .insert_release(
                 "policy_release",
@@ -950,11 +1079,13 @@ mod tests {
                 "user-admin",
                 1_765_000_000_000,
             )
+            .await
             .unwrap();
 
         assert!(
             store
                 .release::<TestRelease>("policy_release", "tenant-b", "release-1")
+                .await
                 .unwrap()
                 .is_none()
         );
@@ -964,22 +1095,76 @@ mod tests {
                     "policy_release",
                     "tenant-b",
                     "release-1",
-                    true,
-                    100,
-                    "user-attacker",
-                    1_765_000_000_100,
+                    ReleaseStateChange {
+                        active: true,
+                        rollout_percentage: 100,
+                        actor_id: "user-attacker",
+                        occurred_at: 1_765_000_000_100,
+                    },
                 )
+                .await
                 .unwrap()
                 .is_none()
         );
 
         let release = store
             .release::<TestRelease>("policy_release", "tenant-a", "release-1")
+            .await
             .unwrap()
             .unwrap();
         assert_eq!(release.payload.name, "policy-a");
         assert!(!release.active);
         drop(store);
+        pool.close().await;
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_admission_consumption_has_one_winner() {
+        let (directory, store, pool) = test_store("consume-race").await;
+        sqlx::query(
+            "INSERT INTO guard_admission_nonces (nonce, decision_id, expires_at) VALUES (?, ?, ?)",
+        )
+        .bind("nonce-1")
+        .bind("decision-1")
+        .bind(2_000_000_000_000_i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (left, right) = tokio::join!(
+            store.consume_admission(
+                "nonce-1",
+                "decision-1",
+                "consumption-left",
+                2_000_000_000_000,
+                1_900_000_000_000,
+            ),
+            store.consume_admission(
+                "nonce-1",
+                "decision-1",
+                "consumption-right",
+                2_000_000_000_000,
+                1_900_000_000_001,
+            )
+        );
+        let statuses = [left.unwrap().0, right.unwrap().0];
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|status| **status == ConsumptionStatus::Consumed)
+                .count(),
+            1
+        );
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|status| **status == ConsumptionStatus::AlreadyUsed)
+                .count(),
+            1
+        );
+        drop(store);
+        pool.close().await;
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -15,6 +15,7 @@ pub const DETECTOR_CONTRACT_VERSION: &str = "conversation-message-detector-relea
 pub const REVIEW_CONTRACT_VERSION: &str = "conversation-message-security-review-v1";
 pub const RISK_SIGNAL_CONTRACT_VERSION: &str = "conversation-message-risk-signal-v1";
 pub const SIMULATION_CONTRACT_VERSION: &str = "conversation-message-simulation-v1";
+pub const CONTEXT_ADMISSION_CONTRACT_VERSION: &str = "context-admission-v1";
 
 #[derive(Clone, Default)]
 pub struct AdmissionArtifact(Zeroizing<String>);
@@ -328,6 +329,67 @@ pub struct RiskSignalResponse {
     pub risk_score: i32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reason_codes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextSource {
+    ToolResult,
+    Web,
+    KnowledgeBase,
+    Repository,
+    Attachment,
+}
+
+impl ContextSource {
+    pub fn message_source(self) -> MessageSource {
+        match self {
+            Self::Web => MessageSource::Web,
+            Self::KnowledgeBase | Self::Attachment => MessageSource::Integration,
+            Self::ToolResult | Self::Repository => MessageSource::Agent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluateContextRequest {
+    pub contract_version: String,
+    pub idempotency_key: String,
+    pub tenant_id: String,
+    pub runtime_id: String,
+    pub workspace_id: String,
+    pub request_id: String,
+    pub route_key: String,
+    pub route_revision: String,
+    pub context_id: String,
+    pub source: ContextSource,
+    pub media_type: String,
+    pub content: String,
+}
+
+impl EvaluateContextRequest {
+    pub fn context_digest(&self) -> String {
+        digest(&self.content)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluateContextResponse {
+    pub contract_version: String,
+    pub decision_id: String,
+    pub context_id: String,
+    pub source: ContextSource,
+    pub context_digest: String,
+    pub allowed: bool,
+    pub verdict: Verdict,
+    pub risk_level: RiskLevel,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reason_codes: Vec<String>,
+    pub policy_revision: String,
+    pub detector_release: String,
+    pub decided_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

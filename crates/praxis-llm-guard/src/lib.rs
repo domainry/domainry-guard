@@ -2,6 +2,7 @@ mod api;
 mod auth;
 mod config;
 mod contract;
+mod database;
 mod detector;
 mod error;
 mod permission_catalog;
@@ -44,7 +45,8 @@ pub async fn run() -> Result<()> {
         &config.signing_key_file,
         &config.data_dir.join("admission-public-keys"),
     )?;
-    let store = store::Store::open(&config.data_dir.join("guard.db"))?;
+    let database = database::HostDatabase::open(config.database).await?;
+    let store = store::Store::new(database);
     let risk_backends = risk_backend::RiskBackends::load(config.risk_backends_file.as_deref())?;
     let service = Arc::new(service::Service::new(store, signer, risk_backends));
     let app = api::router(

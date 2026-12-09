@@ -9,6 +9,7 @@ Guard 是 Rust 实现的独立 HTTP 服务。企业业务只能通过版本化 H
 ## 当前边界
 
 - `POST /v1/conversation-messages/evaluate`：幂等评估一条 Conversation 消息。
+- `POST /v1/contexts/evaluate`：使用独立 `context-admission-v1` 合同评估 Tool Result、Web、KB、Repository 或 Attachment 文本；只接受精确 `guard_context:evaluate` Service Grant，不与 Prompt Admission 混用，也不签 Runtime Message Artifact。Source Owner 与失败语义见 [`docs/context-admission.md`](docs/context-admission.md)。
 - `POST /v1/conversation-messages/simulate`：使用调用方提交的未发布 Policy/Detector Definition 只读模拟测试场景；不签 Artifact、不消费 Nonce、不写生产 Decision/Finding/Review/Release/Audit 账本，响应不回显场景正文或身份事实。
 - `GET /v1/conversation-message-decisions/{decision_id}`：回查不含消息原文和 Token 的脱敏判定证据。
 - `GET /v1/security-findings/{finding_id}`：回查阻断、待审或隔离 Finding 的脱敏证据。
@@ -21,13 +22,13 @@ Guard 是 Rust 实现的独立 HTTP 服务。企业业务只能通过版本化 H
 - `POST /v1/policy-releases/{release_id}/activate|deactivate`：按 1–100% 确定性灰度激活，停用新版本即可回落到仍激活的旧版本。
 - `POST /v1/detector-releases`、`GET /v1/detector-releases`：创建和查询不可变的签名检测器规则包。
 - `POST /v1/detector-releases/{release_id}/activate|deactivate`：灰度发布或回滚检测器规则包。
-- `GET /live`：进程存活检查；`GET /ready`：包含 SQLite 探活的就绪检查。
+- `GET /live`：进程存活检查；`GET /ready`：包含当前 Host Database 探活的就绪检查。
 - `GET /metrics`：带服务凭据抓取的低基数 Prometheus 判定、错误、延迟和检测器版本指标，不包含 tenant/user/message 标签。
 - 服务间调用只接受 `praxis-identity` 签发、最长五分钟、`audience=praxis-llm-guard` 且带精确 Resource/Action Grant 的 Ed25519 Service Principal；不再存在调用方清单、长期静态 Bearer 或可替任意 Tenant 的万能 Token。`evaluate` 的 Grant 按 `desktop|web|mobile|agent|automation|integration|api` 分开，声明错误来源不能复用权限。
 - `evaluate` 同时要求 `X-Praxis-Subject-Token`，Guard 自己向 Identity 解析 Human Session 和 Access Bundle，并要求 Service Principal 与 Human Principal 的 Tenant 完全相同。请求 JSON 不再接收 tenant/user/organization/role/device；这些事实由 Guard 从已验证 Principal 注入。管理 API 只接受 Human Bearer，租户和 Actor 同样不从 Body、Query 或转发 Header 获取。
-- SQLite 只持久化请求指纹、移除 Admission Artifact 后的判定响应、Artifact 摘要、一次性 Nonce 和脱敏证据索引，不持久化可用的 Admission Artifact、原始消息、附件正文或最近会话正文。精确幂等重试根据已保存的不可变事实、Nonce 和到期时间确定性重建相同签名 Artifact；数据库泄漏不能直接得到尚未消费的 Bearer Artifact。
+- Host Database 只持久化请求指纹、移除 Admission Artifact 后的判定响应、Artifact 摘要、一次性 Nonce 和脱敏证据索引，不持久化可用的 Admission Artifact、原始消息、工具结果、附件正文或最近会话正文。精确幂等重试根据已保存的不可变事实、Nonce 和到期时间确定性重建相同签名 Artifact；数据库泄漏不能直接得到尚未消费的 Bearer Artifact。
 - Contract 只为当前可执行的 `allow` 判定签发短期 Admission Artifact。Artifact 精确绑定 Workspace、Session、Conversation Revision、Message ID、`prompt|steer` 用途、Run ID、完整规范化消息摘要、附件/上下文摘要和企业 Principal 事实。Runtime 只核对自己拥有的运行时事实；Enterprise Adapter 负责从可信 Identity Principal 派生并核对 tenant/organization/user/role/device/source，不能相信 Client 自报值。当前没有正文 sanitizer，因此验签器显式拒绝 `sanitize`，避免把未净化原文送入 Agent。
-- ACP 消息中实际面向 Agent 的图片、内嵌文本资源和 Resource Link 与正文一起判定：图片和二进制身份绑定字节摘要，内嵌文本正文直接进入检测器；未进入本次 Conversation 的后续网页、代码库、工具输出和知识库内容不由 Guard 重复扫描。
+- ACP 消息中实际面向 Agent 的图片、内嵌文本资源和 Resource Link 与正文一起判定：图片和二进制身份绑定字节摘要，内嵌文本正文直接进入检测器。后续 Tool Result、Web、代码库和知识库内容不混入原 Prompt 请求，而由各 Source Owner 在内容进入 Runtime 或模型前通过独立 Context Admission 逐项评估；低信任 Runtime 不持有 Guard Service Credential。
 - Admission Artifact 固定为 `key_id.payload.signature`，签名同时覆盖 `key_id` 与 payload，并固定核对 `issuer=praxis-llm-guard`、`audience=praxis-code-runtime`。Guard 保存不可变历史公钥；受信部署/控制面用自己的 Guard 凭据取得完整 Trust Bundle，原子写入只读文件并挂载给 Runtime 验签模块。Runtime 不为取公钥而持有 Guard Service Token、不按未知 Key ID 临时联网取钥，也不信任 Artifact 自带公钥；错误 Trust Domain、未知 Key ID、错误算法、过长 Artifact、额外 Claim、过期或超长 TTL 一律 fail closed。
 - AdmissionToken 明确区分 `automatic` 与 `human_review`；人工批准 Token 还绑定 Review ID，同一 Finding 只能形成一次最终复核，Token 也只能消费一次。
 - 人工批准不会把 Artifact 推给 Console 或 Client。原 Client 以同一 Message ID 和相同事实重试后，由 Enterprise Adapter 重新调用 Guard；Guard 核对最终 Review 后才签发或刷新 `human_review` Artifact。Runtime 不调用 Guard，也不保存 Guard 专用 Envelope。
@@ -53,13 +54,19 @@ Guard 是 Rust 实现的独立 HTTP 服务。企业业务只能通过版本化 H
 
 ## 本地运行
 
-服务固定默认监听 `127.0.0.1:31930`，并只使用数据目录中的一个 SQLite 数据库：
+服务固定默认监听 `127.0.0.1:31930`，每个进程只打开一个 Host Database 连接池。本地默认使用数据目录中的固定 SQLite 文件，生产可切换 PostgreSQL、MySQL 或 TiDB，业务服务和 HTTP Contract 不按数据库分叉：
 
 ```bash
 cargo run --package praxis-llm-guard
 ```
 
-`praxis-llm-guard` 二进制只启动 HTTP daemon，没有命令行参数、子命令、离线扫描或第二种运行模式。端口固定为 `31930`；本地默认只监听 `127.0.0.1`。部署系统提供 `PRAXIS_LLM_GUARD_LISTEN_HOST`、`PRAXIS_LLM_GUARD_DATA_DIR`、`PRAXIS_IDENTITY_ENDPOINT`、`PRAXIS_IDENTITY_RUNTIME_ISSUER`、`PRAXIS_IDENTITY_TRUST_BUNDLE_FILE`、`PRAXIS_LLM_GUARD_MANAGEMENT_ORIGINS`，以及可选的 `PRAXIS_LLM_GUARD_DEVELOPMENT_HTTP_HOSTS`、`PRAXIS_LLM_GUARD_SIGNING_KEY_FILE` 和 `PRAXIS_LLM_GUARD_RISK_BACKENDS_FILE`。配置不能改变端口或启动第二种进程形态。
+`praxis-llm-guard` 二进制只启动 HTTP daemon，没有命令行参数、子命令、离线扫描或第二种运行模式。端口固定为 `31930`；本地默认只监听 `127.0.0.1`。数据库配置为：
+
+- `DATABASE_DRIVER=sqlite`：只接受绝对路径 `APP_DB_PATH`，拒绝 DSN 和 Schema；
+- `DATABASE_DRIVER=postgres`：要求 `DATABASE_DSN`，可选 `DATABASE_SCHEMA`；
+- `DATABASE_DRIVER=mysql|tidb`：要求 `DATABASE_DSN`，拒绝文件路径和独立 Schema；TiDB 强制悲观事务并拒绝隔离检查绕过。
+
+部署系统还提供 `PRAXIS_LLM_GUARD_LISTEN_HOST`、`PRAXIS_LLM_GUARD_DATA_DIR`、`PRAXIS_IDENTITY_ENDPOINT`、`PRAXIS_IDENTITY_RUNTIME_ISSUER`、`PRAXIS_IDENTITY_TRUST_BUNDLE_FILE`、`PRAXIS_LLM_GUARD_MANAGEMENT_ORIGINS`，以及可选的 `PRAXIS_LLM_GUARD_DEVELOPMENT_HTTP_HOSTS`、`PRAXIS_LLM_GUARD_SIGNING_KEY_FILE` 和 `PRAXIS_LLM_GUARD_RISK_BACKENDS_FILE`。配置不能改变端口或启动第二种进程形态。DSN 只存在于进程配置和编排 Secret，`Debug`、日志及稳定错误均不输出 DSN、用户名、密码、SQL 或驱动原始错误。
 
 `PRAXIS_IDENTITY_TRUST_BUNDLE_FILE` 是 Identity 发布的只读 JWKS。Guard 在本地严格校验 Service JWT 的 `typ`、算法、Key ID、签名、Issuer、Audience、Principal Type、Tenant、Authorization Revision、Assurance、短 TTL 和精确 Grant；Human Bearer 不在 Guard 本地猜测结构，而是通过无代理、拒绝重定向、有界响应的 Identity HTTP Client 解析 Session 和 Access Bundle。生产 Identity Endpoint 强制 HTTPS；本地 HTTP Host 必须逐项写进开发 Allowlist。
 

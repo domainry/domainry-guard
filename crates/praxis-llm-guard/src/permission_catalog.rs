@@ -447,6 +447,13 @@ fn permission_definitions() -> Vec<PermissionDefinition> {
             "会話判定を表示",
         ),
         (
+            "guard_context",
+            "evaluate",
+            "Evaluate untrusted model context",
+            "评估不可信模型上下文",
+            "信頼されていないモデルコンテキストを評価",
+        ),
+        (
             "guard_detector_release",
             "activate",
             "Activate detector releases",
