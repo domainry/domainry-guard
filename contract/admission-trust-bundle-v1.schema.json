@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domainry.dev/contracts/guard/admission-trust-bundle-v1.schema.json",
+  "title": "Praxis LLM Guard Admission Trust Bundle v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract_version", "issuer", "audience", "keys"],
+  "properties": {
+    "contract_version": { "const": "praxis-llm-guard-admission-trust-bundle-v1" },
+    "issuer": { "const": "praxis-llm-guard" },
+    "audience": { "const": "praxis-code-runtime" },
+    "keys": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["algorithm", "key_id", "public_key"],
+        "properties": {
+          "algorithm": { "const": "Ed25519" },
+          "key_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+          "public_key": { "type": "string", "minLength": 43, "maxLength": 43 }
+        }
+      }
+    }
+  }
+}

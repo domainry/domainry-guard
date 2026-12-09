@@ -1,22 +1,20 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://domainry.dev/contracts/guard/create-security-feedback-request-v1.schema.json",
-  "title": "Domainry Guard Create Security Feedback Request v1",
+  "title": "Praxis LLM Guard Create Security Feedback Request v1",
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "contract_version", "idempotency_key", "tenant_id", "decision_id", "session_id",
-    "message_id", "message_digest", "kind", "actor_id"
+    "contract_version", "idempotency_key", "decision_id", "session_id",
+    "message_id", "message_digest", "kind"
   ],
   "properties": {
     "contract_version": { "const": "conversation-message-security-review-v1" },
     "idempotency_key": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
-    "tenant_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
     "decision_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
     "session_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
     "message_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
     "message_digest": { "$ref": "evaluate-conversation-message-response-v1.schema.json#/$defs/digest" },
-    "kind": { "enum": ["false_positive", "false_negative", "confirmed_threat"] },
-    "actor_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" }
+    "kind": { "enum": ["false_positive", "false_negative", "confirmed_threat"] }
   }
 }

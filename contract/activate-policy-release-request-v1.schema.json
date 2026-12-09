@@ -1,12 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://domainry.dev/contracts/guard/activate-policy-release-request-v1.schema.json",
-  "title": "Domainry Guard Activate Policy Release Request v1",
+  "title": "Praxis LLM Guard Activate Policy Release Request v1",
   "type": "object",
   "additionalProperties": false,
-  "required": ["rollout_percentage", "actor_id"],
+  "required": ["rollout_percentage"],
   "properties": {
-    "rollout_percentage": { "type": "integer", "minimum": 1, "maximum": 100 },
-    "actor_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" }
+    "rollout_percentage": { "type": "integer", "minimum": 1, "maximum": 100 }
   }
 }

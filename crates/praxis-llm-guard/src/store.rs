@@ -194,18 +194,20 @@ impl Store {
         }
         append_audit(
             &transaction,
-            &value.tenant_id,
-            "guard",
-            "decision.created",
-            "conversation_message_decision",
-            &value.evidence.decision_id,
-            serde_json::json!({
-                "verdict": value.evidence.verdict,
-                "risk_level": value.evidence.risk_level,
-                "policy_revision": value.evidence.policy_revision,
-                "detector_release": value.evidence.detector_release,
-            }),
-            value.evidence.decided_at,
+            AuditEvent {
+                tenant_id: &value.tenant_id,
+                actor_id: "guard",
+                action: "decision.created",
+                resource_type: "conversation_message_decision",
+                resource_id: &value.evidence.decision_id,
+                details: serde_json::json!({
+                    "verdict": value.evidence.verdict,
+                    "risk_level": value.evidence.risk_level,
+                    "policy_revision": value.evidence.policy_revision,
+                    "detector_release": value.evidence.detector_release,
+                }),
+                occurred_at: value.evidence.decided_at,
+            },
         )?;
         transaction.commit()?;
         Ok(())
@@ -482,13 +484,15 @@ impl Store {
         )?;
         append_audit(
             &transaction,
-            tenant_id,
-            &review.actor_id,
-            "finding.reviewed",
-            "security_finding",
-            &review.finding_id,
-            serde_json::json!({"outcome": outcome, "reason": reason}),
-            review.reviewed_at,
+            AuditEvent {
+                tenant_id,
+                actor_id: &review.actor_id,
+                action: "finding.reviewed",
+                resource_type: "security_finding",
+                resource_id: &review.finding_id,
+                details: serde_json::json!({"outcome": outcome, "reason": reason}),
+                occurred_at: review.reviewed_at,
+            },
         )?;
         transaction.commit()?;
         Ok(())
@@ -542,13 +546,15 @@ impl Store {
         )?;
         append_audit(
             &transaction,
-            tenant_id,
-            &feedback.actor_id,
-            "security_feedback.created",
-            "conversation_message_decision",
-            &feedback.decision_id,
-            serde_json::json!({"kind": kind}),
-            feedback.created_at,
+            AuditEvent {
+                tenant_id,
+                actor_id: &feedback.actor_id,
+                action: "security_feedback.created",
+                resource_type: "conversation_message_decision",
+                resource_id: &feedback.decision_id,
+                details: serde_json::json!({"kind": kind}),
+                occurred_at: feedback.created_at,
+            },
         )?;
         transaction.commit()?;
         Ok(())
@@ -574,15 +580,18 @@ impl Store {
             &format!("INSERT INTO {table} (release_id, tenant_id, payload_json, created_at) VALUES (?1, ?2, ?3, ?4)"),
             params![release_id, tenant_id, payload, created_at],
         )?;
+        let action = format!("{kind}.created");
         append_audit(
             &transaction,
-            tenant_id,
-            actor_id,
-            &format!("{kind}.created"),
-            kind,
-            release_id,
-            serde_json::json!({}),
-            created_at,
+            AuditEvent {
+                tenant_id,
+                actor_id,
+                action: &action,
+                resource_type: kind,
+                resource_id: release_id,
+                details: serde_json::json!({}),
+                occurred_at: created_at,
+            },
         )?;
         transaction.commit()?;
         Ok(())
@@ -591,6 +600,7 @@ impl Store {
     pub fn release<T: DeserializeOwned>(
         &self,
         kind: &str,
+        tenant_id: &str,
         release_id: &str,
     ) -> Result<Option<StoredRelease<T>>> {
         let table = release_table(kind)?;
@@ -600,8 +610,8 @@ impl Store {
             .expect("Guard database mutex poisoned");
         let row = connection
             .query_row(
-                &format!("SELECT payload_json, active, rollout_percentage, COALESCE(activated_at, 0) FROM {table} WHERE release_id = ?1"),
-                params![release_id],
+                &format!("SELECT payload_json, active, rollout_percentage, COALESCE(activated_at, 0) FROM {table} WHERE tenant_id = ?1 AND release_id = ?2"),
+                params![tenant_id, release_id],
                 |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, bool>(1)?, row.get::<_, i32>(2)?, row.get::<_, i64>(3)?)),
             )
             .optional()?;
@@ -638,6 +648,7 @@ impl Store {
     pub fn set_release_active<T: DeserializeOwned>(
         &self,
         kind: &str,
+        tenant_id: &str,
         release_id: &str,
         active: bool,
         rollout_percentage: i32,
@@ -651,16 +662,16 @@ impl Store {
             .expect("Guard database mutex poisoned");
         let transaction = connection.transaction()?;
         let updated = transaction.execute(
-            &format!("UPDATE {table} SET active = ?1, rollout_percentage = ?2, activated_at = CASE WHEN ?1 = 1 THEN ?3 ELSE NULL END WHERE release_id = ?4"),
-            params![active, rollout_percentage, occurred_at, release_id],
+            &format!("UPDATE {table} SET active = ?1, rollout_percentage = ?2, activated_at = CASE WHEN ?1 = 1 THEN ?3 ELSE NULL END WHERE tenant_id = ?4 AND release_id = ?5"),
+            params![active, rollout_percentage, occurred_at, tenant_id, release_id],
         )?;
         if updated == 0 {
             return Ok(None);
         }
-        let (payload, tenant_id): (Vec<u8>, String) = transaction.query_row(
-            &format!("SELECT payload_json, tenant_id FROM {table} WHERE release_id = ?1"),
-            params![release_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+        let payload: Vec<u8> = transaction.query_row(
+            &format!("SELECT payload_json FROM {table} WHERE tenant_id = ?1 AND release_id = ?2"),
+            params![tenant_id, release_id],
+            |row| row.get(0),
         )?;
         let action = if active {
             format!("{kind}.activated")
@@ -669,13 +680,15 @@ impl Store {
         };
         append_audit(
             &transaction,
-            &tenant_id,
-            actor_id,
-            &action,
-            kind,
-            release_id,
-            serde_json::json!({"rollout_percentage": rollout_percentage}),
-            occurred_at,
+            AuditEvent {
+                tenant_id,
+                actor_id,
+                action: &action,
+                resource_type: kind,
+                resource_id: release_id,
+                details: serde_json::json!({"rollout_percentage": rollout_percentage}),
+                occurred_at,
+            },
         )?;
         transaction.commit()?;
         Ok(Some(StoredRelease {
@@ -721,14 +734,18 @@ fn finding_from_decision(decision: ConversationMessageDecision) -> SecurityFindi
         role_key: decision.role_key,
         device_id: decision.device_id,
         source: decision.source,
+        workspace_id: decision.workspace_id,
         session_id: decision.session_id,
         conversation_revision: decision.conversation_revision,
         message_id: decision.message_id,
+        message_use: decision.message_use,
+        run_id: decision.run_id,
         verdict: decision.verdict,
         risk_level: decision.risk_level,
         reason_codes: decision.reason_codes,
         allowed_actions: decision.allowed_actions,
         message_digest: decision.message_digest,
+        canonical_message_digest: decision.canonical_message_digest,
         attachment_digest: decision.attachment_digest,
         context_digest: decision.context_digest,
         policy_revision: decision.policy_revision,
@@ -756,19 +773,20 @@ fn decode_release<T: DeserializeOwned>(
     })
 }
 
-fn append_audit(
-    transaction: &rusqlite::Transaction<'_>,
-    tenant_id: &str,
-    actor_id: &str,
-    action: &str,
-    resource_type: &str,
-    resource_id: &str,
+struct AuditEvent<'a> {
+    tenant_id: &'a str,
+    actor_id: &'a str,
+    action: &'a str,
+    resource_type: &'a str,
+    resource_id: &'a str,
     details: serde_json::Value,
     occurred_at: i64,
-) -> Result<()> {
+}
+
+fn append_audit(transaction: &rusqlite::Transaction<'_>, event: AuditEvent<'_>) -> Result<()> {
     transaction.execute(
         "INSERT INTO guard_audit_events (event_id, tenant_id, actor_id, action, resource_type, resource_id, details_json, occurred_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![new_id("audit")?, tenant_id, actor_id, action, resource_type, resource_id, serde_json::to_vec(&details)?, occurred_at],
+        params![new_id("audit")?, event.tenant_id, event.actor_id, event.action, event.resource_type, event.resource_id, serde_json::to_vec(&event.details)?, event.occurred_at],
     )?;
     Ok(())
 }
@@ -888,3 +906,80 @@ CREATE TABLE IF NOT EXISTS guard_audit_events (
 );
 CREATE INDEX IF NOT EXISTS idx_guard_audit_tenant_time ON guard_audit_events (tenant_id, occurred_at DESC);
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct TestRelease {
+        name: String,
+    }
+
+    fn test_store(name: &str) -> (std::path::PathBuf, Store) {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "praxis-llm-guard-store-{name}-{}-{suffix}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let store = Store::open(&directory.join("guard.db")).unwrap();
+        (directory, store)
+    }
+
+    #[test]
+    fn release_read_and_activation_are_tenant_scoped() {
+        let (directory, store) = test_store("release-tenant");
+        store
+            .insert_release(
+                "policy_release",
+                "release-1",
+                "tenant-a",
+                &TestRelease {
+                    name: "policy-a".to_owned(),
+                },
+                "user-admin",
+                1_765_000_000_000,
+            )
+            .unwrap();
+
+        assert!(
+            store
+                .release::<TestRelease>("policy_release", "tenant-b", "release-1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .set_release_active::<TestRelease>(
+                    "policy_release",
+                    "tenant-b",
+                    "release-1",
+                    true,
+                    100,
+                    "user-attacker",
+                    1_765_000_000_100,
+                )
+                .unwrap()
+                .is_none()
+        );
+
+        let release = store
+            .release::<TestRelease>("policy_release", "tenant-a", "release-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(release.payload.name, "policy-a");
+        assert!(!release.active);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}

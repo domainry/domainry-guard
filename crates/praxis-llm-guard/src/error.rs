@@ -15,6 +15,22 @@ impl AppError {
         Self::new(StatusCode::BAD_REQUEST, "guard.request_invalid", message)
     }
 
+    pub fn unsupported_media_type() -> Self {
+        Self::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "guard.content_type_invalid",
+            "Content-Type must be application/json",
+        )
+    }
+
+    pub fn payload_too_large() -> Self {
+        Self::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "guard.request_too_large",
+            "Request body exceeds the size limit",
+        )
+    }
+
     pub fn unauthorized(code: &'static str, message: impl Into<String>) -> Self {
         Self::new(StatusCode::UNAUTHORIZED, code, message)
     }
@@ -35,8 +51,8 @@ impl AppError {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, code, message)
     }
 
-    pub fn internal(error: impl std::fmt::Display) -> Self {
-        eprintln!("Domainry Guard internal error: {error}");
+    pub fn internal(_error: impl std::fmt::Display) -> Self {
+        eprintln!("Praxis LLM Guard internal operation failed");
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "guard.internal",
@@ -69,3 +85,19 @@ impl IntoResponse for AppError {
 }
 
 pub type AppResult<T> = std::result::Result<T, AppError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn internal_error_never_reflects_provider_or_token_content() {
+        let secret = "provider rejected sk-live-sensitive-token";
+        let error = AppError::internal(secret);
+        assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.code, "guard.internal");
+        assert_eq!(error.message, "Guard could not complete the request");
+        assert!(!error.to_string().contains(secret));
+        assert!(!error.message.contains("sk-live-sensitive-token"));
+    }
+}

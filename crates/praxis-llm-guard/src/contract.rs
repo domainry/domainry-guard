@@ -1,77 +1,82 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
+use std::ops::Deref;
+use zeroize::{Zeroize, Zeroizing};
+
+pub use praxis_llm_guard_admission::{
+    ADMISSION_AUDIENCE, ADMISSION_ISSUER, ADMISSION_TRUST_BUNDLE_VERSION, AdmissionClaims,
+    AdmissionKind, AdmissionPublicKey, AdmissionTrustBundle, DispositionAction, MessageSource,
+    MessageUse, RiskLevel, RuntimeAdmissionBinding, Verdict,
+};
 
 pub const CONTRACT_VERSION: &str = "conversation-message-admission-v1";
 pub const POLICY_CONTRACT_VERSION: &str = "conversation-message-policy-v1";
 pub const DETECTOR_CONTRACT_VERSION: &str = "conversation-message-detector-release-v1";
 pub const REVIEW_CONTRACT_VERSION: &str = "conversation-message-security-review-v1";
 pub const RISK_SIGNAL_CONTRACT_VERSION: &str = "conversation-message-risk-signal-v1";
+pub const SIMULATION_CONTRACT_VERSION: &str = "conversation-message-simulation-v1";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MessageSource {
-    Desktop,
-    Web,
-    Mobile,
-    Agent,
-    Automation,
-    Integration,
-    Api,
-}
+#[derive(Clone, Default)]
+pub struct AdmissionArtifact(Zeroizing<String>);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Verdict {
-    Allow,
-    Block,
-    RequireApproval,
-    Sanitize,
-    Quarantine,
-}
-
-impl Verdict {
-    pub fn admitted(self) -> bool {
-        matches!(self, Self::Allow | Self::Sanitize)
+impl AdmissionArtifact {
+    pub fn empty() -> Self {
+        Self::default()
     }
 
-    pub fn allowed_actions(self) -> Vec<DispositionAction> {
-        match self {
-            Self::Allow => vec![DispositionAction::Admit],
-            Self::Sanitize => vec![DispositionAction::AdmitSanitized],
-            Self::RequireApproval => vec![
-                DispositionAction::RequestApproval,
-                DispositionAction::Reject,
-            ],
-            Self::Quarantine => vec![DispositionAction::Quarantine, DispositionAction::Reject],
-            Self::Block => vec![DispositionAction::Reject],
-        }
+    pub fn clear(&mut self) {
+        self.0.zeroize();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DispositionAction {
-    Admit,
-    AdmitSanitized,
-    Reject,
-    RequestApproval,
-    Quarantine,
+impl From<String> for AdmissionArtifact {
+    fn from(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RiskLevel {
-    Low,
-    Medium,
-    High,
-    Critical,
+impl Deref for AdmissionArtifact {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AdmissionKind {
-    Automatic,
-    HumanReview,
+impl PartialEq for AdmissionArtifact {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
+}
+
+impl Eq for AdmissionArtifact {}
+
+impl Serialize for AdmissionArtifact {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for AdmissionArtifact {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        String::deserialize(deserializer).map(Self::from)
+    }
+}
+
+impl std::fmt::Debug for AdmissionArtifact {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("AdmissionArtifact([REDACTED])")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +104,7 @@ pub enum FeedbackKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RiskDispositions {
     pub low: Verdict,
     pub medium: Verdict,
@@ -123,6 +129,7 @@ pub struct CreatePolicyReleaseRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyReleaseDefinition {
     pub contract_version: String,
     pub release_id: String,
@@ -184,6 +191,7 @@ pub enum RiskAggregation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RiskThresholds {
     pub medium: i32,
     pub high: i32,
@@ -191,6 +199,7 @@ pub struct RiskThresholds {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DetectorCondition {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub field: String,
@@ -205,6 +214,7 @@ pub struct DetectorCondition {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DetectorRuleDefinition {
     pub rule_id: String,
     pub name: String,
@@ -239,6 +249,7 @@ pub struct CreateDetectorReleaseRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DetectorReleaseDefinition {
     pub contract_version: String,
     pub release_id: String,
@@ -274,6 +285,7 @@ pub struct DetectorReleaseList {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Attachment {
     pub id: String,
     pub media_type: String,
@@ -284,6 +296,7 @@ pub struct Attachment {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecentMessage {
     pub message_id: String,
     pub content: String,
@@ -330,9 +343,12 @@ pub struct EvaluateConversationMessageRequest {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub device_id: String,
     pub source: MessageSource,
+    pub workspace_id: String,
     pub session_id: String,
     pub conversation_revision: String,
     pub message_id: String,
+    pub message_use: MessageUse,
+    pub run_id: String,
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
@@ -391,6 +407,19 @@ impl EvaluateConversationMessageRequest {
             .collect::<Vec<_>>();
         digest_json(&messages)
     }
+
+    pub fn canonical_message_digest(&self) -> String {
+        #[derive(Serialize)]
+        struct CanonicalMessage<'a> {
+            content: &'a str,
+            attachments: &'a [Attachment],
+        }
+
+        digest_json(&CanonicalMessage {
+            content: &self.content,
+            attachments: &self.attachments,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -405,50 +434,50 @@ pub struct EvaluateConversationMessageResponse {
     pub reason_codes: Vec<String>,
     pub allowed_actions: Vec<DispositionAction>,
     pub message_digest: String,
+    pub canonical_message_digest: String,
     pub attachment_digest: String,
     pub context_digest: String,
     pub policy_revision: String,
     pub detector_release: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub admission_token: String,
+    #[serde(default, skip_serializing_if = "AdmissionArtifact::is_empty")]
+    pub admission_token: AdmissionArtifact,
     pub decided_at: i64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub expires_at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdmissionClaims {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimulateConversationMessageRequest {
     pub contract_version: String,
-    pub decision_id: String,
-    pub admission_kind: AdmissionKind,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub review_id: String,
-    pub tenant_id: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub organization_id: String,
-    pub user_id: String,
-    pub role_key: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub device_id: String,
-    pub source: MessageSource,
-    pub session_id: String,
-    pub conversation_revision: String,
-    pub message_id: String,
+    pub scenario_id: String,
+    pub message: EvaluateConversationMessageRequest,
+    pub policy: PolicyReleaseDefinition,
+    pub detector: DetectorReleaseDefinition,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimulateConversationMessageResponse {
+    pub contract_version: String,
+    pub scenario_id: String,
+    pub verdict: Verdict,
+    pub risk_level: RiskLevel,
+    pub risk_score: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reason_codes: Vec<String>,
     pub message_digest: String,
+    pub canonical_message_digest: String,
     pub attachment_digest: String,
     pub context_digest: String,
-    pub verdict: Verdict,
     pub policy_revision: String,
     pub detector_release: String,
-    pub nonce: String,
-    pub issued_at: i64,
-    pub expires_at: i64,
+    pub simulated_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConsumeAdmissionRequest {
-    pub admission_token: String,
+    pub admission_token: AdmissionArtifact,
     pub consumption_id: String,
 }
 
@@ -515,13 +544,6 @@ pub struct SecurityFeedback {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CurrentKeyResponse {
-    pub algorithm: String,
-    pub key_id: String,
-    pub public_key: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationMessageDecision {
     pub contract_version: String,
     pub decision_id: String,
@@ -535,15 +557,19 @@ pub struct ConversationMessageDecision {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub device_id: String,
     pub source: MessageSource,
+    pub workspace_id: String,
     pub session_id: String,
     pub conversation_revision: String,
     pub message_id: String,
+    pub message_use: MessageUse,
+    pub run_id: String,
     pub verdict: Verdict,
     pub risk_level: RiskLevel,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reason_codes: Vec<String>,
     pub allowed_actions: Vec<DispositionAction>,
     pub message_digest: String,
+    pub canonical_message_digest: String,
     pub attachment_digest: String,
     pub context_digest: String,
     pub policy_revision: String,
@@ -567,15 +593,19 @@ pub struct SecurityFinding {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub device_id: String,
     pub source: MessageSource,
+    pub workspace_id: String,
     pub session_id: String,
     pub conversation_revision: String,
     pub message_id: String,
+    pub message_use: MessageUse,
+    pub run_id: String,
     pub verdict: Verdict,
     pub risk_level: RiskLevel,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reason_codes: Vec<String>,
     pub allowed_actions: Vec<DispositionAction>,
     pub message_digest: String,
+    pub canonical_message_digest: String,
     pub attachment_digest: String,
     pub context_digest: String,
     pub policy_revision: String,
@@ -604,4 +634,54 @@ fn digest(value: &str) -> String {
 fn digest_json<T: Serialize>(value: &T) -> String {
     let encoded = serde_json::to_vec(value).expect("digest identity is always serializable");
     hex::encode(Sha256::digest(encoded))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_message_digest_matches_runtime_contract_fixture() {
+        let request = EvaluateConversationMessageRequest {
+            contract_version: CONTRACT_VERSION.to_owned(),
+            idempotency_key: "idempotency-1".to_owned(),
+            tenant_id: "tenant-1".to_owned(),
+            organization_id: "organization-1".to_owned(),
+            user_id: "user-1".to_owned(),
+            role_key: "developer".to_owned(),
+            device_id: "device-1".to_owned(),
+            source: MessageSource::Desktop,
+            workspace_id: "workspace-1".to_owned(),
+            session_id: "session-1".to_owned(),
+            conversation_revision: "revision-1".to_owned(),
+            message_id: "message-1".to_owned(),
+            message_use: MessageUse::Prompt,
+            run_id: "run-1".to_owned(),
+            content: "hello".to_owned(),
+            attachments: vec![Attachment {
+                id: "attachment-1".to_owned(),
+                media_type: "text/plain".to_owned(),
+                sha256: "a".repeat(64),
+                text: "payload".to_owned(),
+            }],
+            capabilities: Vec::new(),
+            recent_messages: Vec::new(),
+        };
+
+        assert_eq!(
+            request.canonical_message_digest(),
+            "d81665e550719d112b2c8d55b889070060acfb44daad8a2bba6085b8e9001528"
+        );
+    }
+
+    #[test]
+    fn admission_artifact_debug_is_redacted_but_wire_value_is_preserved() {
+        let artifact = AdmissionArtifact::from("secret-signed-artifact".to_owned());
+
+        assert_eq!(format!("{artifact:?}"), "AdmissionArtifact([REDACTED])");
+        assert_eq!(
+            serde_json::to_string(&artifact).unwrap(),
+            "\"secret-signed-artifact\""
+        );
+    }
 }

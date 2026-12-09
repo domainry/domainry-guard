@@ -1,12 +1,17 @@
-use crate::contract::{
-    EvaluateConversationMessageRequest, RISK_SIGNAL_CONTRACT_VERSION, RiskSignalRequest,
-    RiskSignalResponse,
+use crate::{
+    contract::{
+        EvaluateConversationMessageRequest, RISK_SIGNAL_CONTRACT_VERSION, RiskSignalRequest,
+        RiskSignalResponse,
+    },
+    secure_file,
 };
 use anyhow::{Context, Result, bail, ensure};
+use reqwest::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap};
 use serde::{Deserialize, Serialize};
-use std::{fs, net::IpAddr, path::Path, time::Duration};
+use std::{net::IpAddr, path::Path, time::Duration};
 use tokio::task::JoinSet;
 use url::Url;
+use zeroize::Zeroizing;
 
 const CONFIGURATION_VERSION: &str = "guard-risk-backends-v1";
 const MAX_RISK_SIGNAL_RESPONSE_BYTES: usize = 64 << 10;
@@ -28,7 +33,7 @@ impl Kind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum Backend {
     Classifier(ClassifierBackend),
     SafetyModel(RiskSignalBackend),
@@ -64,20 +69,20 @@ impl Backend {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct ClassifierBackend {
     release_id: String,
     endpoint: Url,
-    token: Option<String>,
+    token: Option<Zeroizing<String>>,
     required: bool,
     client: reqwest::Client,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct RiskSignalBackend {
     release_id: String,
     endpoint: Url,
-    token: String,
+    token: Zeroizing<String>,
     required: bool,
     client: reqwest::Client,
 }
@@ -105,8 +110,9 @@ impl RiskBackends {
                 backends: Vec::new(),
             });
         };
-        let payload = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-        if payload.is_empty() || payload.len() > 1 << 20 {
+        let payload =
+            secure_file::read_config_bytes(path, "Guard risk backend configuration", 1 << 20)?;
+        if payload.is_empty() {
             bail!("Guard risk backend configuration size is invalid");
         }
         let configuration: Configuration =
@@ -216,28 +222,15 @@ impl ClassifierBackend {
                 },
             });
         if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
+            request = request.bearer_auth(token.as_str());
         }
-        let mut response = request.send().await?;
-        ensure!(
-            response.status().is_success(),
-            "classifier upstream returned {}",
-            response.status()
-        );
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_CLASSIFIER_RESPONSE_BYTES as u64)
-        {
-            bail!("classifier upstream response is too large");
-        }
-        let mut payload = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            ensure!(
-                payload.len().saturating_add(chunk.len()) <= MAX_CLASSIFIER_RESPONSE_BYTES,
-                "classifier upstream response is too large"
-            );
-            payload.extend_from_slice(&chunk);
-        }
+        let response = request.send().await?;
+        let payload = bounded_json_response(
+            response,
+            "classifier upstream",
+            MAX_CLASSIFIER_RESPONSE_BYTES,
+        )
+        .await?;
         let parsed: ClassificationResponse =
             serde_json::from_slice(&payload).context("decode classifier upstream response")?;
         let labels = match parsed {
@@ -298,23 +291,16 @@ impl RiskSignalBackend {
         let response = self
             .client
             .post(self.endpoint.clone())
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.as_str())
             .json(&request)
             .send()
             .await?;
-        if !response.status().is_success() {
-            bail!("unexpected HTTP status {}", response.status());
-        }
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_RISK_SIGNAL_RESPONSE_BYTES as u64)
-        {
-            bail!("risk signal response is too large");
-        }
-        let payload = response.bytes().await?;
-        if payload.len() > MAX_RISK_SIGNAL_RESPONSE_BYTES {
-            bail!("risk signal response is too large");
-        }
+        let payload = bounded_json_response(
+            response,
+            "risk signal upstream",
+            MAX_RISK_SIGNAL_RESPONSE_BYTES,
+        )
+        .await?;
         let response: RiskSignalResponse =
             serde_json::from_slice(&payload).context("decode risk signal response")?;
         if response.contract_version != RISK_SIGNAL_CONTRACT_VERSION
@@ -515,32 +501,85 @@ fn parse_endpoint(kind: Kind, value: &str, allow_path: bool) -> Result<Url> {
 
 fn http_client(timeout_ms: i32) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_millis((timeout_ms as u64).min(1000)))
         .timeout(Duration::from_millis(timeout_ms as u64))
         .build()?)
 }
 
-fn read_token(path: &Path) -> Result<String> {
+fn read_token(path: &Path) -> Result<Zeroizing<String>> {
     if !path.is_absolute() {
         bail!("risk backend token_file must be absolute");
     }
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file() {
-        bail!("risk backend token must be a regular file");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            bail!("risk backend token permissions are too broad");
-        }
-    }
-    let token = fs::read_to_string(path)?.trim().to_owned();
+    let raw = secure_file::read_private_string(path, "risk backend token", 8 * 1024)?;
+    let token = Zeroizing::new(raw.trim().to_owned());
     if !(32..=4096).contains(&token.len()) || token.chars().any(char::is_whitespace) {
         bail!("risk backend token is invalid");
     }
     Ok(token)
+}
+
+async fn bounded_json_response(
+    mut response: reqwest::Response,
+    label: &str,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    ensure!(
+        response.status() == reqwest::StatusCode::OK,
+        "{label} returned {}",
+        response.status()
+    );
+    validate_json_headers(response.headers(), label, limit)?;
+    let mut payload = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            payload.len().saturating_add(chunk.len()) <= limit,
+            "{label} response is too large"
+        );
+        payload.extend_from_slice(&chunk);
+    }
+    Ok(payload)
+}
+
+fn validate_json_headers(headers: &HeaderMap, label: &str, limit: usize) -> Result<()> {
+    let mut content_types = headers.get_all(CONTENT_TYPE).iter();
+    let content_type = content_types
+        .next()
+        .context(format!("{label} response is missing Content-Type"))?;
+    ensure!(
+        content_types.next().is_none(),
+        "{label} response has multiple Content-Type values"
+    );
+    let media_type = content_type
+        .to_str()
+        .context(format!("{label} response Content-Type is invalid"))?
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    ensure!(
+        media_type.eq_ignore_ascii_case("application/json"),
+        "{label} response Content-Type must be application/json"
+    );
+    ensure!(
+        headers.get_all(CONTENT_ENCODING).iter().next().is_none(),
+        "{label} response must not be content encoded"
+    );
+    let mut content_lengths = headers.get_all(CONTENT_LENGTH).iter();
+    if let Some(value) = content_lengths.next() {
+        ensure!(
+            content_lengths.next().is_none(),
+            "{label} response has multiple Content-Length values"
+        );
+        let value = value
+            .to_str()
+            .context(format!("{label} response Content-Length is invalid"))?
+            .parse::<usize>()
+            .context(format!("{label} response Content-Length is invalid"))?;
+        ensure!(value <= limit, "{label} response is too large");
+    }
+    Ok(())
 }
 
 fn valid_identifier(value: &str, maximum: usize) -> bool {
@@ -556,4 +595,33 @@ fn loopback_host(host: &str) -> bool {
         || host
             .parse::<IpAddr>()
             .is_ok_and(|address| address.is_loopback())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::HeaderValue;
+
+    #[test]
+    fn json_response_headers_are_strict_and_bounded() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("64"));
+        validate_json_headers(&headers, "test upstream", 64).unwrap();
+
+        headers.append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        assert!(validate_json_headers(&headers, "test upstream", 64).is_err());
+        headers.remove(CONTENT_TYPE);
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert!(validate_json_headers(&headers, "test upstream", 64).is_err());
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        assert!(validate_json_headers(&headers, "test upstream", 64).is_err());
+        headers.remove(CONTENT_ENCODING);
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("65"));
+        assert!(validate_json_headers(&headers, "test upstream", 64).is_err());
+    }
 }

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domainry.dev/contracts/guard/simulate-conversation-message-request-v1.schema.json",
+  "title": "Praxis LLM Guard Simulate Conversation Message Request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract_version", "scenario_id", "message", "policy", "detector"],
+  "properties": {
+    "contract_version": { "const": "conversation-message-simulation-v1" },
+    "scenario_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "message": { "$ref": "conversation-message-admission-v1.schema.json" },
+    "policy": { "$ref": "conversation-message-policy-release-v1.schema.json#/properties/definition" },
+    "detector": { "$ref": "conversation-message-detector-release-v1.schema.json#/properties/definition" }
+  }
+}

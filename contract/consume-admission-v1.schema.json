@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://domainry.dev/contracts/guard/consume-admission-v1.schema.json",
-  "title": "Domainry Guard Consume Admission Request v1",
+  "title": "Praxis LLM Guard Consume Admission Request v1",
   "type": "object",
   "additionalProperties": false,
   "required": ["admission_token", "consumption_id"],

@@ -1,0 +1,1045 @@
+use crate::{
+    auth::{
+        Authenticator, AuthorizationError, HumanOperation, HumanPrincipal, ServiceOperation,
+        ServicePrincipal,
+    },
+    contract::{
+        ActivatePolicyReleaseRequest, Attachment, ConsumeAdmissionRequest,
+        CreateDetectorReleaseRequest, CreatePolicyReleaseRequest, CreateSecurityFeedbackRequest,
+        DeactivatePolicyReleaseRequest, DetectorReleaseDefinition, DetectorRuleDefinition,
+        FeedbackKind, MessageSource, MessageUse, PolicyReleaseDefinition, RecentMessage,
+        ReviewFindingRequest, ReviewOutcome, ReviewReason, RiskAggregation, RiskDispositions,
+        RiskThresholds, SimulateConversationMessageRequest,
+    },
+    error::{AppError, AppResult},
+    service::Service,
+};
+use axum::{
+    Json, Router,
+    body::{Body, to_bytes},
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{
+        HeaderMap, HeaderValue, Method, Request, StatusCode,
+        header::{
+            ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
+            ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_REQUEST_HEADERS,
+            ACCESS_CONTROL_REQUEST_METHOD, AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, VARY,
+        },
+    },
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::{Deserialize, de};
+use std::{collections::HashSet, fmt, sync::Arc};
+
+const SUBJECT_TOKEN_HEADER: &str = "x-praxis-subject-token";
+const MAX_REQUEST_BODY_BYTES: usize = 6 << 20;
+
+#[derive(Clone)]
+struct AppState {
+    service: Arc<Service>,
+    authenticator: Arc<Authenticator>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EvaluateMessageBody {
+    contract_version: String,
+    idempotency_key: String,
+    source: MessageSource,
+    workspace_id: String,
+    session_id: String,
+    conversation_revision: String,
+    message_id: String,
+    message_use: MessageUse,
+    run_id: String,
+    content: String,
+    #[serde(default)]
+    attachments: Vec<Attachment>,
+    #[serde(default)]
+    capabilities: Vec<String>,
+    #[serde(default)]
+    recent_messages: Vec<RecentMessage>,
+}
+
+impl EvaluateMessageBody {
+    fn bind(
+        self,
+        principal: &HumanPrincipal,
+    ) -> crate::contract::EvaluateConversationMessageRequest {
+        crate::contract::EvaluateConversationMessageRequest {
+            contract_version: self.contract_version,
+            idempotency_key: self.idempotency_key,
+            tenant_id: principal.tenant_id.clone(),
+            organization_id: principal.organization_id.clone(),
+            user_id: principal.user_id.clone(),
+            role_key: principal.role_key.clone(),
+            device_id: String::new(),
+            source: self.source,
+            workspace_id: self.workspace_id,
+            session_id: self.session_id,
+            conversation_revision: self.conversation_revision,
+            message_id: self.message_id,
+            message_use: self.message_use,
+            run_id: self.run_id,
+            content: self.content,
+            attachments: self.attachments,
+            capabilities: self.capabilities,
+            recent_messages: self.recent_messages,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimulateMessageBody {
+    contract_version: String,
+    scenario_id: String,
+    message: EvaluateMessageBody,
+    policy: PolicyReleaseDefinition,
+    detector: DetectorReleaseDefinition,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewFindingBody {
+    contract_version: String,
+    idempotency_key: String,
+    finding_id: String,
+    session_id: String,
+    conversation_revision: String,
+    message_id: String,
+    message_digest: String,
+    attachment_digest: String,
+    context_digest: String,
+    outcome: ReviewOutcome,
+    reason: ReviewReason,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecurityFeedbackBody {
+    contract_version: String,
+    idempotency_key: String,
+    decision_id: String,
+    session_id: String,
+    message_id: String,
+    message_digest: String,
+    kind: FeedbackKind,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreatePolicyReleaseBody {
+    policy_id: String,
+    #[serde(default)]
+    organization_id: String,
+    #[serde(default)]
+    role_key: String,
+    #[serde(default)]
+    source: Option<MessageSource>,
+    priority: i32,
+    dispositions: RiskDispositions,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateDetectorReleaseBody {
+    detector_id: String,
+    #[serde(default)]
+    organization_id: String,
+    #[serde(default)]
+    role_key: String,
+    #[serde(default)]
+    source: Option<MessageSource>,
+    priority: i32,
+    aggregation: RiskAggregation,
+    thresholds: RiskThresholds,
+    rules: Vec<DetectorRuleDefinition>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActivateReleaseBody {
+    rollout_percentage: i32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeactivateReleaseBody {}
+
+pub fn router(
+    service: Arc<Service>,
+    authenticator: Arc<Authenticator>,
+    management_origins: Arc<HashSet<String>>,
+) -> Router {
+    let state = AppState {
+        service,
+        authenticator,
+    };
+    Router::new()
+        .route("/live", get(live))
+        .route("/ready", get(ready))
+        .route("/metrics", get(metrics))
+        .route("/v1/conversation-messages/evaluate", post(evaluate))
+        .route("/v1/conversation-messages/simulate", post(simulate))
+        .route(
+            "/v1/conversation-message-decisions/{decision_id}",
+            get(decision),
+        )
+        .route("/v1/security-findings", get(list_findings))
+        .route("/v1/security-findings/{finding_id}", get(finding))
+        .route(
+            "/v1/security-findings/{finding_id}/review",
+            post(review_finding),
+        )
+        .route("/v1/security-feedback", post(create_feedback))
+        .route("/v1/admission-trust-bundle", get(admission_trust_bundle))
+        .route("/v1/admissions/consume", post(consume_admission))
+        .route(
+            "/v1/policy-releases",
+            post(create_policy_release).get(list_policy_releases),
+        )
+        .route(
+            "/v1/policy-releases/{release_id}/activate",
+            post(activate_policy_release),
+        )
+        .route(
+            "/v1/policy-releases/{release_id}/deactivate",
+            post(deactivate_policy_release),
+        )
+        .route(
+            "/v1/detector-releases",
+            post(create_detector_release).get(list_detector_releases),
+        )
+        .route(
+            "/v1/detector-releases/{release_id}/activate",
+            post(activate_detector_release),
+        )
+        .route(
+            "/v1/detector-releases/{release_id}/deactivate",
+            post(deactivate_detector_release),
+        )
+        .layer(DefaultBodyLimit::max(6 << 20))
+        .layer(middleware::from_fn_with_state(
+            management_origins,
+            security_headers,
+        ))
+        .with_state(state)
+}
+
+async fn live() -> Json<serde_json::Value> {
+    Json(serde_json::json!({"status": "ready"}))
+}
+
+async fn ready(State(state): State<AppState>) -> AppResult<Json<serde_json::Value>> {
+    state.service.ready()?;
+    Ok(Json(serde_json::json!({"status": "ready"})))
+}
+
+async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> AppResult<Response> {
+    authorize_service(&state, &headers, ServiceOperation::MetricsRead)?;
+    Ok((
+        [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
+        state.service.metrics()?,
+    )
+        .into_response())
+}
+
+async fn evaluate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<EvaluateMessageBody>,
+) -> AppResult<Json<crate::contract::EvaluateConversationMessageResponse>> {
+    let service = authorize_service(&state, &headers, ServiceOperation::Evaluate(input.source))?;
+    let subject_token = unique_header(&headers, SUBJECT_TOKEN_HEADER).ok_or_else(|| {
+        AppError::unauthorized(
+            "guard.subject_credential_invalid",
+            "Subject credential is invalid",
+        )
+    })?;
+    let subject =
+        authorize_human_token(&state, subject_token, HumanOperation::MessageSubmit).await?;
+    require_same_tenant(&service, &subject)?;
+    Ok(Json(state.service.evaluate(input.bind(&subject)).await?))
+}
+
+async fn simulate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<SimulateMessageBody>,
+) -> AppResult<Json<crate::contract::SimulateConversationMessageResponse>> {
+    let principal = authorize_human(&state, &headers, HumanOperation::Simulation).await?;
+    let mut policy = input.policy;
+    policy.tenant_id = principal.tenant_id.clone();
+    let mut detector = input.detector;
+    detector.tenant_id = principal.tenant_id.clone();
+    let input = SimulateConversationMessageRequest {
+        contract_version: input.contract_version,
+        scenario_id: input.scenario_id,
+        message: input.message.bind(&principal),
+        policy,
+        detector,
+    };
+    Ok(Json(state.service.simulate(input).await?))
+}
+
+async fn admission_trust_bundle(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<crate::contract::AdmissionTrustBundle>> {
+    authorize_service(&state, &headers, ServiceOperation::AdmissionTrustBundleRead)?;
+    Ok(Json(state.service.admission_trust_bundle()))
+}
+
+async fn consume_admission(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ConsumeAdmissionRequest>,
+) -> AppResult<Json<crate::contract::AdmissionConsumption>> {
+    let principal = authorize_service(&state, &headers, ServiceOperation::AdmissionConsume)?;
+    Ok(Json(
+        state
+            .service
+            .consume_admission(input, &principal.tenant_id)?,
+    ))
+}
+
+async fn decision(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(decision_id): Path<String>,
+) -> AppResult<Json<crate::contract::ConversationMessageDecision>> {
+    let principal = authorize_human(&state, &headers, HumanOperation::DecisionRead).await?;
+    let decision = state.service.decision(&decision_id)?.ok_or_else(|| {
+        AppError::not_found(
+            "guard.decision_not_found",
+            "Conversation message decision was not found",
+        )
+    })?;
+    ensure_tenant_visible(&decision.tenant_id, &principal)?;
+    Ok(Json(decision))
+}
+
+async fn finding(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(finding_id): Path<String>,
+) -> AppResult<Json<crate::contract::SecurityFinding>> {
+    let principal = authorize_human(&state, &headers, HumanOperation::FindingRead).await?;
+    let finding = state.service.finding(&finding_id)?.ok_or_else(|| {
+        AppError::not_found("guard.finding_not_found", "Security finding was not found")
+    })?;
+    ensure_tenant_visible(&finding.tenant_id, &principal)?;
+    Ok(Json(finding))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FindingQuery {
+    #[serde(default)]
+    status: String,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+async fn list_findings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FindingQuery>,
+) -> AppResult<Json<crate::store::FindingList>> {
+    let principal = authorize_human(&state, &headers, HumanOperation::FindingRead).await?;
+    Ok(Json(state.service.list_findings(
+        &principal.tenant_id,
+        &query.status,
+        query.limit,
+    )?))
+}
+
+async fn review_finding(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(finding_id): Path<String>,
+    Json(input): Json<ReviewFindingBody>,
+) -> AppResult<Json<crate::contract::HumanReview>> {
+    let principal = authorize_human(&state, &headers, HumanOperation::FindingReview).await?;
+    if input.finding_id.trim() != finding_id.trim() {
+        return Err(AppError::bad_request(
+            "Finding path and request body do not match",
+        ));
+    }
+    let input = ReviewFindingRequest {
+        contract_version: input.contract_version,
+        idempotency_key: input.idempotency_key,
+        tenant_id: principal.tenant_id,
+        finding_id: input.finding_id,
+        session_id: input.session_id,
+        conversation_revision: input.conversation_revision,
+        message_id: input.message_id,
+        message_digest: input.message_digest,
+        attachment_digest: input.attachment_digest,
+        context_digest: input.context_digest,
+        outcome: input.outcome,
+        reason: input.reason,
+        actor_id: principal.user_id,
+    };
+    Ok(Json(state.service.review_finding(input)?))
+}
+
+async fn create_feedback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<SecurityFeedbackBody>,
+) -> AppResult<(StatusCode, Json<crate::contract::SecurityFeedback>)> {
+    let principal = authorize_human(&state, &headers, HumanOperation::FeedbackCreate).await?;
+    let input = CreateSecurityFeedbackRequest {
+        contract_version: input.contract_version,
+        idempotency_key: input.idempotency_key,
+        tenant_id: principal.tenant_id,
+        decision_id: input.decision_id,
+        session_id: input.session_id,
+        message_id: input.message_id,
+        message_digest: input.message_digest,
+        kind: input.kind,
+        actor_id: principal.user_id,
+    };
+    Ok((
+        StatusCode::CREATED,
+        Json(state.service.create_feedback(input)?),
+    ))
+}
+
+async fn create_policy_release(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<CreatePolicyReleaseBody>,
+) -> AppResult<(StatusCode, Json<crate::contract::PolicyRelease>)> {
+    let principal = authorize_human(&state, &headers, HumanOperation::PolicyCreate).await?;
+    let input = CreatePolicyReleaseRequest {
+        policy_id: input.policy_id,
+        tenant_id: principal.tenant_id,
+        organization_id: input.organization_id,
+        role_key: input.role_key,
+        source: input.source,
+        priority: input.priority,
+        dispositions: input.dispositions,
+        actor_id: principal.user_id,
+    };
+    Ok((
+        StatusCode::CREATED,
+        Json(state.service.create_policy_release(input)?),
+    ))
+}
+
+async fn list_policy_releases(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<crate::contract::PolicyReleaseList>> {
+    let principal = authorize_human(&state, &headers, HumanOperation::PolicyRead).await?;
+    Ok(Json(
+        state.service.list_policy_releases(&principal.tenant_id)?,
+    ))
+}
+
+async fn activate_policy_release(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(release_id): Path<String>,
+    Json(input): Json<ActivateReleaseBody>,
+) -> AppResult<Json<crate::contract::PolicyRelease>> {
+    let principal = authorize_human(&state, &headers, HumanOperation::PolicyActivate).await?;
+    let input = ActivatePolicyReleaseRequest {
+        rollout_percentage: input.rollout_percentage,
+        actor_id: principal.user_id.clone(),
+    };
+    state
+        .service
+        .set_policy_release_active(
+            &principal.tenant_id,
+            &release_id,
+            true,
+            input.rollout_percentage,
+            &input.actor_id,
+        )?
+        .map(Json)
+        .ok_or_else(|| {
+            AppError::not_found(
+                "guard.policy_release_not_found",
+                "Policy release was not found",
+            )
+        })
+}
+
+async fn deactivate_policy_release(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(release_id): Path<String>,
+    Json(_input): Json<DeactivateReleaseBody>,
+) -> AppResult<Json<crate::contract::PolicyRelease>> {
+    let principal = authorize_human(&state, &headers, HumanOperation::PolicyDeactivate).await?;
+    let input = DeactivatePolicyReleaseRequest {
+        actor_id: principal.user_id.clone(),
+    };
+    state
+        .service
+        .set_policy_release_active(&principal.tenant_id, &release_id, false, 0, &input.actor_id)?
+        .map(Json)
+        .ok_or_else(|| {
+            AppError::not_found(
+                "guard.policy_release_not_found",
+                "Policy release was not found",
+            )
+        })
+}
+
+async fn create_detector_release(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<CreateDetectorReleaseBody>,
+) -> AppResult<(StatusCode, Json<crate::contract::DetectorRelease>)> {
+    let principal = authorize_human(&state, &headers, HumanOperation::DetectorCreate).await?;
+    let input = CreateDetectorReleaseRequest {
+        detector_id: input.detector_id,
+        tenant_id: principal.tenant_id,
+        organization_id: input.organization_id,
+        role_key: input.role_key,
+        source: input.source,
+        priority: input.priority,
+        aggregation: input.aggregation,
+        thresholds: input.thresholds,
+        rules: input.rules,
+        actor_id: principal.user_id,
+    };
+    Ok((
+        StatusCode::CREATED,
+        Json(state.service.create_detector_release(input)?),
+    ))
+}
+
+async fn list_detector_releases(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<crate::contract::DetectorReleaseList>> {
+    let principal = authorize_human(&state, &headers, HumanOperation::DetectorRead).await?;
+    Ok(Json(
+        state.service.list_detector_releases(&principal.tenant_id)?,
+    ))
+}
+
+async fn activate_detector_release(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(release_id): Path<String>,
+    Json(input): Json<ActivateReleaseBody>,
+) -> AppResult<Json<crate::contract::DetectorRelease>> {
+    let principal = authorize_human(&state, &headers, HumanOperation::DetectorActivate).await?;
+    let input = ActivatePolicyReleaseRequest {
+        rollout_percentage: input.rollout_percentage,
+        actor_id: principal.user_id.clone(),
+    };
+    state
+        .service
+        .set_detector_release_active(
+            &principal.tenant_id,
+            &release_id,
+            true,
+            input.rollout_percentage,
+            &input.actor_id,
+        )?
+        .map(Json)
+        .ok_or_else(|| {
+            AppError::not_found(
+                "guard.detector_release_not_found",
+                "Detector release was not found",
+            )
+        })
+}
+
+async fn deactivate_detector_release(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(release_id): Path<String>,
+    Json(_input): Json<DeactivateReleaseBody>,
+) -> AppResult<Json<crate::contract::DetectorRelease>> {
+    let principal = authorize_human(&state, &headers, HumanOperation::DetectorDeactivate).await?;
+    let input = DeactivatePolicyReleaseRequest {
+        actor_id: principal.user_id.clone(),
+    };
+    state
+        .service
+        .set_detector_release_active(&principal.tenant_id, &release_id, false, 0, &input.actor_id)?
+        .map(Json)
+        .ok_or_else(|| {
+            AppError::not_found(
+                "guard.detector_release_not_found",
+                "Detector release was not found",
+            )
+        })
+}
+
+async fn authorize_human(
+    state: &AppState,
+    headers: &HeaderMap,
+    operation: HumanOperation,
+) -> AppResult<HumanPrincipal> {
+    if headers.contains_key(COOKIE) {
+        return Err(AppError::unauthorized(
+            "guard.bearer_required",
+            "Bearer authentication is required",
+        ));
+    }
+    let token = bearer_token(headers)?;
+    authorize_human_token(state, token, operation).await
+}
+
+async fn authorize_human_token(
+    state: &AppState,
+    token: &str,
+    operation: HumanOperation,
+) -> AppResult<HumanPrincipal> {
+    state
+        .authenticator
+        .authorize_human(token, operation)
+        .await
+        .map_err(map_authorization_error)
+}
+
+fn authorize_service(
+    state: &AppState,
+    headers: &HeaderMap,
+    operation: ServiceOperation,
+) -> AppResult<ServicePrincipal> {
+    let token = bearer_token(headers)?;
+    state
+        .authenticator
+        .authorize_service(token, operation)
+        .map_err(map_authorization_error)
+}
+
+fn bearer_token(headers: &HeaderMap) -> AppResult<&str> {
+    let authorization = unique_header(headers, AUTHORIZATION.as_str()).ok_or_else(|| {
+        AppError::unauthorized("guard.unauthorized", "Bearer credential is invalid")
+    })?;
+    authorization
+        .strip_prefix("Bearer ")
+        .ok_or_else(|| AppError::unauthorized("guard.unauthorized", "Bearer credential is invalid"))
+}
+
+fn map_authorization_error(error: AuthorizationError) -> AppError {
+    match error {
+        AuthorizationError::Invalid => {
+            AppError::unauthorized("guard.unauthorized", "Credential is invalid")
+        }
+        AuthorizationError::Forbidden => {
+            AppError::forbidden("guard.forbidden", "Principal is not allowed")
+        }
+        AuthorizationError::Unavailable => AppError::unavailable(
+            "guard.identity_unavailable",
+            "Identity authority is unavailable",
+        ),
+    }
+}
+
+fn unique_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    value.to_str().ok()
+}
+
+fn require_same_tenant(service: &ServicePrincipal, subject: &HumanPrincipal) -> AppResult<()> {
+    if service.tenant_id != subject.tenant_id {
+        return Err(AppError::forbidden(
+            "guard.tenant_scope_mismatch",
+            "Service and subject tenant scopes do not match",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_tenant_visible(tenant_id: &str, principal: &HumanPrincipal) -> AppResult<()> {
+    if tenant_id != principal.tenant_id {
+        return Err(AppError::not_found(
+            "guard.resource_not_found",
+            "Guard resource was not found",
+        ));
+    }
+    Ok(())
+}
+
+async fn security_headers(
+    State(origins): State<Arc<HashSet<String>>>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let browser_route = browser_management_route(request.uri().path());
+    if forbidden_identity_headers(request.headers()) {
+        return secure_error(AppError::bad_request(
+            "Caller-authored identity headers are forbidden",
+        ));
+    }
+    let origin = unique_header(request.headers(), ORIGIN.as_str()).map(str::to_owned);
+    if request.headers().get_all(ORIGIN).iter().count() > 1 {
+        return secure_error(AppError::bad_request("Origin header is invalid"));
+    }
+    if origin.is_some() && !browser_route {
+        return secure_error(AppError::forbidden(
+            "guard.origin_forbidden",
+            "Browser origin is not allowed for this endpoint",
+        ));
+    }
+    if let Some(origin) = origin.as_deref()
+        && !management_origin_allowed(&origins, origin)
+    {
+        return secure_error(AppError::forbidden(
+            "guard.origin_forbidden",
+            "Browser origin is not allowed",
+        ));
+    }
+    if request.method() == Method::OPTIONS {
+        return preflight_response(request.headers(), origin.as_deref());
+    }
+    let request = match validate_json_body(request).await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let mut response = next.run(request).await;
+    apply_security_headers(&mut response);
+    if let Some(origin) = origin.as_deref()
+        && let Ok(value) = HeaderValue::from_str(origin)
+    {
+        response
+            .headers_mut()
+            .insert(ACCESS_CONTROL_ALLOW_ORIGIN, value);
+        response
+            .headers_mut()
+            .insert(VARY, HeaderValue::from_static("Origin"));
+    }
+    response
+}
+
+async fn validate_json_body(request: Request<Body>) -> Result<Request<Body>, Response> {
+    if request.method() != Method::POST {
+        return Ok(request);
+    }
+    let mut content_types = request.headers().get_all(CONTENT_TYPE).iter();
+    let content_type = content_types.next().and_then(|value| value.to_str().ok());
+    if content_types.next().is_some() || content_type != Some("application/json") {
+        return Err(secure_error(AppError::unsupported_media_type()));
+    }
+    let (parts, body) = request.into_parts();
+    let payload = to_bytes(body, MAX_REQUEST_BODY_BYTES)
+        .await
+        .map_err(|_| secure_error(AppError::payload_too_large()))?;
+    if serde_json::from_slice::<NoDuplicateJson>(&payload).is_err() {
+        return Err(secure_error(AppError::bad_request(
+            "Request JSON is invalid",
+        )));
+    }
+    Ok(Request::from_parts(parts, Body::from(payload)))
+}
+
+fn secure_error(error: AppError) -> Response {
+    let mut response = error.into_response();
+    apply_security_headers(&mut response);
+    response
+}
+
+fn apply_security_headers(response: &mut Response) {
+    response
+        .headers_mut()
+        .insert("cache-control", HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    response.headers_mut().insert(
+        "content-security-policy",
+        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'; base-uri 'none'"),
+    );
+    response
+        .headers_mut()
+        .insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    response.headers_mut().insert(
+        "permissions-policy",
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+}
+
+fn preflight_response(headers: &HeaderMap, origin: Option<&str>) -> Response {
+    let Some(origin) = origin else {
+        return secure_error(AppError::bad_request(
+            "Origin header is required for preflight",
+        ));
+    };
+    let requested_method = unique_header(headers, ACCESS_CONTROL_REQUEST_METHOD.as_str());
+    if !matches!(requested_method, Some("GET" | "POST")) {
+        return secure_error(AppError::forbidden(
+            "guard.cors_preflight_forbidden",
+            "Requested method is not allowed",
+        ));
+    }
+    let requested_headers =
+        unique_header(headers, ACCESS_CONTROL_REQUEST_HEADERS.as_str()).unwrap_or_default();
+    if requested_headers
+        .split(',')
+        .map(|value| value.trim().to_ascii_lowercase())
+        .any(|value| !matches!(value.as_str(), "authorization" | "content-type"))
+    {
+        return secure_error(AppError::forbidden(
+            "guard.cors_preflight_forbidden",
+            "Requested headers are not allowed",
+        ));
+    }
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    apply_security_headers(&mut response);
+    if let Ok(value) = HeaderValue::from_str(origin) {
+        response
+            .headers_mut()
+            .insert(ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    response.headers_mut().insert(
+        ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST"),
+    );
+    response.headers_mut().insert(
+        ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Authorization, Content-Type"),
+    );
+    response
+        .headers_mut()
+        .insert(VARY, HeaderValue::from_static("Origin"));
+    response
+}
+
+fn browser_management_route(path: &str) -> bool {
+    path == "/v1/conversation-messages/simulate"
+        || path.starts_with("/v1/conversation-message-decisions/")
+        || path == "/v1/security-findings"
+        || path.starts_with("/v1/security-findings/")
+        || path == "/v1/security-feedback"
+        || path == "/v1/policy-releases"
+        || path.starts_with("/v1/policy-releases/")
+        || path == "/v1/detector-releases"
+        || path.starts_with("/v1/detector-releases/")
+}
+
+fn management_origin_allowed(origins: &HashSet<String>, origin: &str) -> bool {
+    origins.contains(origin)
+}
+
+fn forbidden_identity_headers(headers: &HeaderMap) -> bool {
+    [
+        "x-tenant-id",
+        "x-domainry-tenant-id",
+        "x-user-id",
+        "x-role-key",
+        "x-principal",
+        "x-authenticated-user",
+    ]
+    .iter()
+    .any(|name| headers.contains_key(*name))
+}
+
+struct NoDuplicateJson;
+
+impl<'de> Deserialize<'de> for NoDuplicateJson {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(NoDuplicateJsonVisitor)
+    }
+}
+
+struct NoDuplicateJsonVisitor;
+
+impl<'de> de::Visitor<'de> for NoDuplicateJsonVisitor {
+    type Value = NoDuplicateJson;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON value without duplicate object fields")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: de::MapAccess<'de>,
+    {
+        let mut names = HashSet::new();
+        while let Some(name) = map.next_key::<String>()? {
+            if !names.insert(name) {
+                return Err(de::Error::custom("duplicate JSON object field"));
+            }
+            map.next_value::<NoDuplicateJson>()?;
+        }
+        Ok(NoDuplicateJson)
+    }
+
+    fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+    where
+        A: de::SeqAccess<'de>,
+    {
+        while sequence.next_element::<NoDuplicateJson>()?.is_some() {}
+        Ok(NoDuplicateJson)
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(NoDuplicateJson)
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(NoDuplicateJson)
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(NoDuplicateJson)
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(NoDuplicateJson)
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(NoDuplicateJson)
+    }
+
+    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
+        Ok(NoDuplicateJson)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(NoDuplicateJson)
+    }
+}
+
+const fn default_limit() -> usize {
+    50
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authorization_header_must_be_unique_and_textual() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer valid-token"),
+        );
+        assert_eq!(
+            unique_header(&headers, AUTHORIZATION.as_str()),
+            Some("Bearer valid-token")
+        );
+
+        headers.append(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer second-token"),
+        );
+        assert!(unique_header(&headers, AUTHORIZATION.as_str()).is_none());
+
+        let mut invalid = HeaderMap::new();
+        invalid.insert(
+            AUTHORIZATION,
+            HeaderValue::from_bytes(b"Bearer \xff").expect("header bytes"),
+        );
+        assert!(unique_header(&invalid, AUTHORIZATION.as_str()).is_none());
+    }
+
+    #[test]
+    fn evaluate_body_rejects_caller_reported_identity() {
+        let body = serde_json::json!({
+            "contract_version": "conversation-message-admission-v1",
+            "idempotency_key": "message-1",
+            "source": "api",
+            "workspace_id": "workspace-1",
+            "session_id": "session-1",
+            "conversation_revision": "revision-1",
+            "message_id": "message-1",
+            "message_use": "prompt",
+            "run_id": "run-1",
+            "content": "Explain this function"
+        });
+        assert!(serde_json::from_value::<EvaluateMessageBody>(body.clone()).is_ok());
+        for identity in ["tenant_id", "user_id", "role_key", "actor_id"] {
+            let mut tampered = body.clone();
+            tampered[identity] = serde_json::json!("attacker-controlled");
+            assert!(
+                serde_json::from_value::<EvaluateMessageBody>(tampered).is_err(),
+                "caller-reported {identity} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_json_names_are_rejected_at_every_depth() {
+        assert!(
+            serde_json::from_str::<NoDuplicateJson>(
+                r#"{"message":{"content":"safe","content":"poisoned"}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<NoDuplicateJson>(r#"[{"tenant_id":"a","tenant_id":"b"}]"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn browser_origin_is_exact_and_internal_routes_are_not_cors_enabled() {
+        let origins = HashSet::from(["https://console.example.test".to_owned()]);
+        assert!(management_origin_allowed(
+            &origins,
+            "https://console.example.test"
+        ));
+        assert!(!management_origin_allowed(
+            &origins,
+            "https://console.example.test.attacker.invalid"
+        ));
+        assert!(browser_management_route("/v1/policy-releases"));
+        for internal in [
+            "/metrics",
+            "/v1/conversation-messages/evaluate",
+            "/v1/admission-trust-bundle",
+            "/v1/admissions/consume",
+        ] {
+            assert!(
+                !browser_management_route(internal),
+                "internal route {internal} unexpectedly accepted browser CORS"
+            );
+        }
+    }
+
+    #[test]
+    fn preflight_allows_only_exact_management_headers_and_methods() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            ORIGIN,
+            HeaderValue::from_static("https://console.example.test"),
+        );
+        headers.insert(
+            ACCESS_CONTROL_REQUEST_METHOD,
+            HeaderValue::from_static("POST"),
+        );
+        headers.insert(
+            ACCESS_CONTROL_REQUEST_HEADERS,
+            HeaderValue::from_static("Authorization, Content-Type"),
+        );
+        assert_eq!(
+            preflight_response(&headers, Some("https://console.example.test")).status(),
+            StatusCode::NO_CONTENT
+        );
+
+        headers.insert(
+            ACCESS_CONTROL_REQUEST_HEADERS,
+            HeaderValue::from_static("Authorization, X-Tenant-ID"),
+        );
+        assert_eq!(
+            preflight_response(&headers, Some("https://console.example.test")).status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+}

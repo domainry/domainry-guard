@@ -1,35 +1,33 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://domainry.dev/contracts/guard/conversation-message-admission-v1.schema.json",
-  "title": "Domainry Guard Conversation Message Admission v1",
+  "title": "Praxis LLM Guard Conversation Message Admission v1",
   "type": "object",
   "additionalProperties": false,
   "required": [
     "contract_version",
     "idempotency_key",
-    "tenant_id",
-    "user_id",
-    "role_key",
     "source",
+    "workspace_id",
     "session_id",
     "conversation_revision",
     "message_id",
+    "message_use",
+    "run_id",
     "content"
   ],
   "properties": {
     "contract_version": { "const": "conversation-message-admission-v1" },
     "idempotency_key": { "$ref": "#/$defs/identity" },
-    "tenant_id": { "$ref": "#/$defs/identity" },
-    "organization_id": { "$ref": "#/$defs/identity" },
-    "user_id": { "$ref": "#/$defs/identity" },
-    "role_key": { "$ref": "#/$defs/identity" },
-    "device_id": { "type": "string", "maxLength": 200 },
     "source": {
       "enum": ["desktop", "web", "mobile", "agent", "automation", "integration", "api"]
     },
+    "workspace_id": { "$ref": "#/$defs/identity" },
     "session_id": { "$ref": "#/$defs/identity" },
     "conversation_revision": { "$ref": "#/$defs/identity" },
     "message_id": { "$ref": "#/$defs/identity" },
+    "message_use": { "enum": ["prompt", "steer"] },
+    "run_id": { "$ref": "#/$defs/identity" },
     "content": { "type": "string", "minLength": 1, "maxLength": 1048576 },
     "attachments": {
       "type": "array",

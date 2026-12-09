@@ -1,13 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://domainry.dev/contracts/guard/security-finding-v1.schema.json",
-  "title": "Domainry Guard Security Finding v1",
+  "title": "Praxis LLM Guard Security Finding v1",
   "type": "object",
   "additionalProperties": false,
   "required": [
     "finding_id", "decision_id", "tenant_id", "user_id", "role_key", "source",
-    "session_id", "conversation_revision", "message_id", "verdict", "risk_level", "allowed_actions", "message_digest",
-    "attachment_digest", "context_digest", "policy_revision", "detector_release", "created_at"
+    "workspace_id", "session_id", "conversation_revision", "message_id", "message_use", "run_id", "verdict", "risk_level", "allowed_actions", "message_digest",
+    "canonical_message_digest", "attachment_digest", "context_digest", "policy_revision", "detector_release", "created_at"
   ],
   "properties": {
     "finding_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
@@ -18,14 +18,18 @@
     "role_key": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
     "device_id": { "type": "string", "maxLength": 200 },
     "source": { "enum": ["desktop", "web", "mobile", "agent", "automation", "integration", "api"] },
+    "workspace_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
     "session_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
     "conversation_revision": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
     "message_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "message_use": { "enum": ["prompt", "steer"] },
+    "run_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
     "verdict": { "enum": ["block", "require_approval", "quarantine"] },
     "risk_level": { "enum": ["medium", "high", "critical"] },
     "reason_codes": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string" } },
     "allowed_actions": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["reject", "request_approval", "quarantine"] } },
     "message_digest": { "$ref": "evaluate-conversation-message-response-v1.schema.json#/$defs/digest" },
+    "canonical_message_digest": { "$ref": "evaluate-conversation-message-response-v1.schema.json#/$defs/digest" },
     "attachment_digest": { "$ref": "evaluate-conversation-message-response-v1.schema.json#/$defs/digest" },
     "context_digest": { "$ref": "evaluate-conversation-message-response-v1.schema.json#/$defs/digest" },
     "policy_revision": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },

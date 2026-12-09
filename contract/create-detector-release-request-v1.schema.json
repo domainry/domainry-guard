@@ -1,15 +1,14 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://domainry.dev/contracts/guard/create-detector-release-request-v1.schema.json",
-  "title": "Domainry Guard Create Detector Release Request v1",
+  "title": "Praxis LLM Guard Create Detector Release Request v1",
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "detector_id", "tenant_id", "priority", "aggregation", "thresholds", "rules", "actor_id"
+    "detector_id", "priority", "aggregation", "thresholds", "rules"
   ],
   "properties": {
     "detector_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
-    "tenant_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
     "organization_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
     "role_key": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
     "source": { "enum": ["desktop", "web", "mobile", "agent", "automation", "integration", "api"] },
@@ -21,7 +20,6 @@
       "minItems": 1,
       "maxItems": 256,
       "items": { "$ref": "conversation-message-detector-release-v1.schema.json#/$defs/rule" }
-    },
-    "actor_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" }
+    }
   }
 }

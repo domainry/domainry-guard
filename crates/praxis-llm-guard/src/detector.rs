@@ -499,12 +499,11 @@ fn expand(value: &str) -> String {
         }
     }
     for candidate in hex_regex().find_iter(value).take(32) {
-        if candidate.as_str().len() % 2 == 0 {
-            if let Ok(decoded) = hex::decode(candidate.as_str()) {
-                if mostly_text(&decoded) {
-                    variants.push(normalize(&String::from_utf8_lossy(&decoded)));
-                }
-            }
+        if candidate.as_str().len() % 2 == 0
+            && let Ok(decoded) = hex::decode(candidate.as_str())
+            && mostly_text(&decoded)
+        {
+            variants.push(normalize(&String::from_utf8_lossy(&decoded)));
         }
     }
     variants.join(" ")
@@ -544,14 +543,14 @@ fn decode_percent(value: &str) -> String {
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let (Some(high), Some(low)) =
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
                 (hex_digit(bytes[index + 1]), hex_digit(bytes[index + 2]))
-            {
-                decoded.push(high * 16 + low);
-                index += 3;
-                continue;
-            }
+        {
+            decoded.push(high * 16 + low);
+            index += 3;
+            continue;
         }
         decoded.push(if bytes[index] == b'+' {
             b' '

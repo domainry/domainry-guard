@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://domainry.dev/contracts/guard/human-review-v1.schema.json",
-  "title": "Domainry Guard Human Review v1",
+  "title": "Praxis LLM Guard Human Review v1",
   "type": "object",
   "additionalProperties": false,
   "required": [

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://domainry.dev/contracts/guard/evaluate-conversation-message-response-v1.schema.json",
-  "title": "Domainry Guard Evaluate Conversation Message Response v1",
+  "title": "Praxis LLM Guard Evaluate Conversation Message Response v1",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -11,6 +11,7 @@
     "risk_level",
     "allowed_actions",
     "message_digest",
+    "canonical_message_digest",
     "attachment_digest",
     "context_digest",
     "policy_revision",
@@ -35,6 +36,7 @@
       "items": { "enum": ["admit", "admit_sanitized", "reject", "request_approval", "quarantine"] }
     },
     "message_digest": { "$ref": "#/$defs/digest" },
+    "canonical_message_digest": { "$ref": "#/$defs/digest" },
     "attachment_digest": { "$ref": "#/$defs/digest" },
     "context_digest": { "$ref": "#/$defs/digest" },
     "policy_revision": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },

@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://domainry.dev/contracts/guard/simulate-conversation-message-response-v1.schema.json",
+  "title": "Praxis LLM Guard Simulate Conversation Message Response v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "scenario_id",
+    "verdict",
+    "risk_level",
+    "risk_score",
+    "message_digest",
+    "canonical_message_digest",
+    "attachment_digest",
+    "context_digest",
+    "policy_revision",
+    "detector_release",
+    "simulated_at"
+  ],
+  "properties": {
+    "contract_version": { "const": "conversation-message-simulation-v1" },
+    "scenario_id": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "verdict": { "enum": ["allow", "block", "require_approval", "quarantine"] },
+    "risk_level": { "enum": ["low", "medium", "high", "critical"] },
+    "risk_score": { "type": "integer", "minimum": 0, "maximum": 10000 },
+    "reason_codes": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+    },
+    "message_digest": { "$ref": "evaluate-conversation-message-response-v1.schema.json#/$defs/digest" },
+    "canonical_message_digest": { "$ref": "evaluate-conversation-message-response-v1.schema.json#/$defs/digest" },
+    "attachment_digest": { "$ref": "evaluate-conversation-message-response-v1.schema.json#/$defs/digest" },
+    "context_digest": { "$ref": "evaluate-conversation-message-response-v1.schema.json#/$defs/digest" },
+    "policy_revision": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "detector_release": { "$ref": "conversation-message-admission-v1.schema.json#/$defs/identity" },
+    "simulated_at": { "type": "integer" }
+  }
+}

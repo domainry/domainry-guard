@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://domainry.dev/contracts/guard/conversation-message-risk-signal-request-v1.schema.json",
-  "title": "Domainry Guard Risk Signal Request v1",
+  "title": "Praxis LLM Guard Risk Signal Request v1",
   "type": "object",
   "additionalProperties": false,
   "required": [
