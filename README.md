@@ -19,9 +19,9 @@ Guard 是 Rust 实现的独立 HTTP 服务。企业业务只能通过版本化 H
 - `GET /v1/admission-trust-bundle`：只向具有 Admission 管理权限的受信部署/控制面发布完整 Ed25519 验签公钥集合；部署系统原子写入只读文件并挂载给 Runtime，Runtime 不联网取钥也不持有 Guard Service Token。
 - `POST /v1/admissions/consume`：使用稳定 `consumption_id` 幂等消费一次性 Admission nonce；相同消费事务可在 Runtime 崩溃后安全重试，不同事务重放、撤销或过期均拒绝。
 - `POST /api/guard-management/v1/policy-releases`、`GET /api/guard-management/v1/policy-releases`：创建和查询不可变的签名策略发布。
-- `POST /api/guard-management/v1/policy-releases/{release_id}/activate|deactivate`：按 1–100% 确定性灰度激活，停用新版本即可回落到仍激活的旧版本。
+- `POST /api/guard-management/v1/policy-releases/{release_id}/activate|deactivate`：按 1–100% 确定性灰度激活，停用新版本即可回落到仍激活的旧版本；必须用列表或创建响应里的 `revision` 发送强 `If-Match: "<revision>"`，旧版本提交返回冲突。
 - `POST /api/guard-management/v1/detector-releases`、`GET /api/guard-management/v1/detector-releases`：创建和查询不可变的签名检测器规则包。
-- `POST /api/guard-management/v1/detector-releases/{release_id}/activate|deactivate`：灰度发布或回滚检测器规则包。
+- `POST /api/guard-management/v1/detector-releases/{release_id}/activate|deactivate`：灰度发布或回滚检测器规则包，同样要求强 `If-Match` 版本栅栏。
 - `GET /live`：进程存活检查；`GET /ready`：包含当前 Host Database 探活的就绪检查。
 - `GET /metrics`：带服务凭据抓取的低基数 Prometheus 判定、错误、延迟和检测器版本指标，不包含 tenant/user/message 标签。
 - 服务间调用只接受 `praxis-identity` 签发、最长五分钟、`audience=praxis-llm-guard` 且带精确 Resource/Action Grant 的 Ed25519 Service Principal；不再存在调用方清单、长期静态 Bearer 或可替任意 Tenant 的万能 Token。`evaluate` 的 Grant 按 `desktop|web|mobile|agent|automation|integration|api` 分开，声明错误来源不能复用权限。
@@ -35,6 +35,7 @@ Guard 是 Rust 实现的独立 HTTP 服务。企业业务只能通过版本化 H
 - AdmissionToken 明确区分 `automatic` 与 `human_review`；人工批准 Token 还绑定 Review ID，同一 Finding 只能形成一次最终复核，Token 也只能消费一次。
 - 人工批准不会把 Artifact 推给 Console 或 Client。原 Client 以同一 Message ID 和相同事实重试后，由 Enterprise Adapter 重新调用 Guard；Guard 核对最终 Review 后才签发或刷新 `human_review` Artifact。Runtime 不调用 Guard，也不保存 Guard 专用 Envelope。
 - 相同租户与幂等键的精确重试返回原判定；事实变化返回冲突。
+- 策略/检测器创建、激活和停用把业务写入、脱敏审计与管理幂等回执放在同一数据库事务内。回执按 Tenant、已认证用户、端点策略和 `Idempotency-Key` 摘要隔离，只持久化域分离 SHA-256，不保存原始幂等键；同键同事实返回首次响应，同键异事实返回冲突。创建和状态变更响应返回强 `ETag`，状态变更使用数据库 CAS 递增 `revision`，防止旧 Console 页面覆盖新状态。
 - 同一 tenant/session/message_id 即使换了幂等键也只保留一个 Decision；消息事实一致时返回原判定，事实变化时返回 `guard.message_conflict`。
 - 原判定的 AdmissionToken 过期后，精确重试保留原 `decision_id` 并原子刷新短期 Token；不会因为一次临时故障让已判定消息永久失效。
 - 内置检测器 v3 会展开 URL、HTML Entity、Base64 和 Hex 文本，组合最近十条消息识别分段绕过，并把外部 Agent、Automation、Integration 的恶意指令升级为自动化滥用阻断。

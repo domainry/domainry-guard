@@ -18,8 +18,9 @@ use crate::{
     risk_backend::RiskBackends,
     signer::Signer,
     store::{
-        ConsumptionStatus, FindingList, FindingStatus, ReleaseStateChange, Store,
-        StoredContextDecision, StoredDecision, StoredRelease,
+        ConsumptionStatus, FindingList, FindingStatus, ManagementWriteContext,
+        ManagementWriteResult, ReleaseStateChange, Store, StoredContextDecision, StoredDecision,
+        StoredRelease,
     },
 };
 use serde::Serialize;
@@ -31,6 +32,12 @@ use std::{
 };
 
 const DEFAULT_POLICY_REVISION: &str = "conversation-message-default-v1";
+
+pub struct ManagementCommand {
+    pub endpoint_policy: String,
+    pub idempotency_key: String,
+    pub expected_revision: Option<i64>,
+}
 
 pub struct Service {
     store: Store,
@@ -713,8 +720,12 @@ impl Service {
     pub async fn create_policy_release(
         &self,
         input: CreatePolicyReleaseRequest,
+        command: ManagementCommand,
     ) -> AppResult<PolicyRelease> {
         validate_policy_request(&input)?;
+        validate_management_command(&command, crate::management::POLICY_CREATE, false)?;
+        let request_fingerprint = fingerprint(&input).map_err(AppError::internal)?;
+        let idempotency_key_digest = management_idempotency_digest(&command.idempotency_key);
         let created_at = now_millis();
         let definition = PolicyReleaseDefinition {
             contract_version: POLICY_CONTRACT_VERSION.to_owned(),
@@ -734,22 +745,28 @@ impl Service {
             definition,
             key_id,
             signature,
+            revision: 1,
             active: false,
             rollout_percentage: 0,
             activated_at: 0,
         };
         self.store
-            .insert_release(
+            .insert_release_idempotent(
                 "policy_release",
                 &release.definition.release_id,
                 &release.definition.tenant_id,
                 &release,
-                &input.actor_id,
+                ManagementWriteContext {
+                    user_id: &input.actor_id,
+                    endpoint_policy: &command.endpoint_policy,
+                    idempotency_key_digest: &idempotency_key_digest,
+                    request_fingerprint: &request_fingerprint,
+                },
                 created_at,
             )
             .await
-            .map_err(AppError::internal)?;
-        Ok(release)
+            .map_err(AppError::internal)
+            .and_then(management_create_result)
     }
 
     pub async fn list_policy_releases(&self, tenant_id: &str) -> AppResult<PolicyReleaseList> {
@@ -777,8 +794,29 @@ impl Service {
         active: bool,
         rollout_percentage: i32,
         actor_id: &str,
+        command: ManagementCommand,
     ) -> AppResult<Option<PolicyRelease>> {
         validate_release_change(release_id, active, rollout_percentage, actor_id)?;
+        validate_management_command(
+            &command,
+            if active {
+                crate::management::POLICY_ACTIVATE
+            } else {
+                crate::management::POLICY_DEACTIVATE
+            },
+            true,
+        )?;
+        let expected_revision = command
+            .expected_revision
+            .ok_or_else(|| AppError::bad_request("management expected revision is required"))?;
+        let request_fingerprint = management_release_change_fingerprint(
+            release_id,
+            active,
+            rollout_percentage,
+            expected_revision,
+        )
+        .map_err(AppError::internal)?;
+        let idempotency_key_digest = management_idempotency_digest(&command.idempotency_key);
         if active {
             let stored = self
                 .store
@@ -790,27 +828,38 @@ impl Service {
             }
         }
         self.store
-            .set_release_active::<PolicyRelease>(
+            .set_release_active_idempotent::<PolicyRelease>(
                 "policy_release",
                 tenant_id,
                 release_id,
                 ReleaseStateChange {
                     active,
                     rollout_percentage,
-                    actor_id,
+                    expected_revision,
+                    management: ManagementWriteContext {
+                        user_id: actor_id,
+                        endpoint_policy: &command.endpoint_policy,
+                        idempotency_key_digest: &idempotency_key_digest,
+                        request_fingerprint: &request_fingerprint,
+                    },
                     occurred_at: now_millis(),
                 },
             )
             .await
             .map_err(AppError::internal)
+            .and_then(management_change_result)
             .map(|value| value.map(apply_policy_state))
     }
 
     pub async fn create_detector_release(
         &self,
         input: CreateDetectorReleaseRequest,
+        command: ManagementCommand,
     ) -> AppResult<DetectorRelease> {
         validate_detector_request(&input)?;
+        validate_management_command(&command, crate::management::DETECTOR_CREATE, false)?;
+        let request_fingerprint = fingerprint(&input).map_err(AppError::internal)?;
+        let idempotency_key_digest = management_idempotency_digest(&command.idempotency_key);
         let created_at = now_millis();
         let definition = DetectorReleaseDefinition {
             contract_version: DETECTOR_CONTRACT_VERSION.to_owned(),
@@ -832,22 +881,28 @@ impl Service {
             definition,
             key_id,
             signature,
+            revision: 1,
             active: false,
             rollout_percentage: 0,
             activated_at: 0,
         };
         self.store
-            .insert_release(
+            .insert_release_idempotent(
                 "detector_release",
                 &release.definition.release_id,
                 &release.definition.tenant_id,
                 &release,
-                &input.actor_id,
+                ManagementWriteContext {
+                    user_id: &input.actor_id,
+                    endpoint_policy: &command.endpoint_policy,
+                    idempotency_key_digest: &idempotency_key_digest,
+                    request_fingerprint: &request_fingerprint,
+                },
                 created_at,
             )
             .await
-            .map_err(AppError::internal)?;
-        Ok(release)
+            .map_err(AppError::internal)
+            .and_then(management_create_result)
     }
 
     pub async fn list_detector_releases(&self, tenant_id: &str) -> AppResult<DetectorReleaseList> {
@@ -875,8 +930,29 @@ impl Service {
         active: bool,
         rollout_percentage: i32,
         actor_id: &str,
+        command: ManagementCommand,
     ) -> AppResult<Option<DetectorRelease>> {
         validate_release_change(release_id, active, rollout_percentage, actor_id)?;
+        validate_management_command(
+            &command,
+            if active {
+                crate::management::DETECTOR_ACTIVATE
+            } else {
+                crate::management::DETECTOR_DEACTIVATE
+            },
+            true,
+        )?;
+        let expected_revision = command
+            .expected_revision
+            .ok_or_else(|| AppError::bad_request("management expected revision is required"))?;
+        let request_fingerprint = management_release_change_fingerprint(
+            release_id,
+            active,
+            rollout_percentage,
+            expected_revision,
+        )
+        .map_err(AppError::internal)?;
+        let idempotency_key_digest = management_idempotency_digest(&command.idempotency_key);
         if active {
             let stored = self
                 .store
@@ -888,19 +964,26 @@ impl Service {
             }
         }
         self.store
-            .set_release_active::<DetectorRelease>(
+            .set_release_active_idempotent::<DetectorRelease>(
                 "detector_release",
                 tenant_id,
                 release_id,
                 ReleaseStateChange {
                     active,
                     rollout_percentage,
-                    actor_id,
+                    expected_revision,
+                    management: ManagementWriteContext {
+                        user_id: actor_id,
+                        endpoint_policy: &command.endpoint_policy,
+                        idempotency_key_digest: &idempotency_key_digest,
+                        request_fingerprint: &request_fingerprint,
+                    },
                     occurred_at: now_millis(),
                 },
             )
             .await
             .map_err(AppError::internal)
+            .and_then(management_change_result)
             .map(|value| value.map(apply_detector_state))
     }
 
@@ -1605,6 +1688,7 @@ fn rollout_applies(
 
 fn apply_policy_state(stored: StoredRelease<PolicyRelease>) -> PolicyRelease {
     PolicyRelease {
+        revision: stored.revision,
         active: stored.active,
         rollout_percentage: stored.rollout_percentage,
         activated_at: stored.activated_at,
@@ -1614,6 +1698,7 @@ fn apply_policy_state(stored: StoredRelease<PolicyRelease>) -> PolicyRelease {
 
 fn apply_detector_state(stored: StoredRelease<DetectorRelease>) -> DetectorRelease {
     DetectorRelease {
+        revision: stored.revision,
         active: stored.active,
         rollout_percentage: stored.rollout_percentage,
         activated_at: stored.activated_at,
@@ -1656,6 +1741,80 @@ fn fused_detector_release(rules: &str, backends: &[String]) -> String {
 
 fn fingerprint<T: Serialize>(value: &T) -> anyhow::Result<String> {
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(value)?)))
+}
+
+fn validate_management_command(
+    command: &ManagementCommand,
+    expected_policy: &str,
+    expected_revision_required: bool,
+) -> AppResult<()> {
+    let expected_revision_valid = if expected_revision_required {
+        command
+            .expected_revision
+            .is_some_and(|revision| revision > 0)
+    } else {
+        command.expected_revision.is_none()
+    };
+    if command.endpoint_policy != expected_policy
+        || !valid_identifier(&command.idempotency_key, 191)
+        || !expected_revision_valid
+    {
+        return Err(AppError::bad_request(
+            "management command contract is invalid",
+        ));
+    }
+    Ok(())
+}
+
+fn management_idempotency_digest(value: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"praxis-llm-guard-management-idempotency-v1\0");
+    digest.update(value.as_bytes());
+    hex::encode(digest.finalize())
+}
+
+fn management_release_change_fingerprint(
+    release_id: &str,
+    active: bool,
+    rollout_percentage: i32,
+    expected_revision: i64,
+) -> anyhow::Result<String> {
+    fingerprint(&serde_json::json!({
+        "release_id": release_id,
+        "active": active,
+        "rollout_percentage": rollout_percentage,
+        "expected_revision": expected_revision,
+    }))
+}
+
+fn management_create_result<T>(result: ManagementWriteResult<T>) -> AppResult<T> {
+    match result {
+        ManagementWriteResult::Applied(value) | ManagementWriteResult::Replayed(value) => Ok(value),
+        ManagementWriteResult::IdempotencyConflict => Err(AppError::conflict(
+            "guard.management_idempotency_conflict",
+            "management idempotency key was reused with different facts",
+        )),
+        ManagementWriteResult::NotFound | ManagementWriteResult::VersionConflict => {
+            Err(AppError::internal("invalid management create result"))
+        }
+    }
+}
+
+fn management_change_result<T>(result: ManagementWriteResult<T>) -> AppResult<Option<T>> {
+    match result {
+        ManagementWriteResult::Applied(value) | ManagementWriteResult::Replayed(value) => {
+            Ok(Some(value))
+        }
+        ManagementWriteResult::IdempotencyConflict => Err(AppError::conflict(
+            "guard.management_idempotency_conflict",
+            "management idempotency key was reused with different facts",
+        )),
+        ManagementWriteResult::NotFound => Ok(None),
+        ManagementWriteResult::VersionConflict => Err(AppError::conflict(
+            "guard.release_version_conflict",
+            "release version changed; reload before retrying",
+        )),
+    }
 }
 
 fn message_fingerprint(input: &EvaluateConversationMessageRequest) -> anyhow::Result<String> {

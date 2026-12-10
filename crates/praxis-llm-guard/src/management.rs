@@ -45,6 +45,7 @@ pub fn policies(origins: &HashSet<String>) -> Result<Vec<ManagementEndpointSecur
                 maximum_bytes: 6 << 20,
                 query: vec![],
                 reauthorization_required: false,
+                expected_version_required: false,
                 success_event: "guard.simulation.completed",
             },
             &origins,
@@ -60,6 +61,7 @@ pub fn policies(origins: &HashSet<String>) -> Result<Vec<ManagementEndpointSecur
                 maximum_bytes: 0,
                 query: vec![],
                 reauthorization_required: false,
+                expected_version_required: false,
                 success_event: "guard.decision.read",
             },
             &origins,
@@ -75,6 +77,7 @@ pub fn policies(origins: &HashSet<String>) -> Result<Vec<ManagementEndpointSecur
                 maximum_bytes: 0,
                 query: vec!["limit", "status"],
                 reauthorization_required: false,
+                expected_version_required: false,
                 success_event: "guard.finding.listed",
             },
             &origins,
@@ -90,6 +93,7 @@ pub fn policies(origins: &HashSet<String>) -> Result<Vec<ManagementEndpointSecur
                 maximum_bytes: 0,
                 query: vec![],
                 reauthorization_required: false,
+                expected_version_required: false,
                 success_event: "guard.finding.read",
             },
             &origins,
@@ -105,6 +109,7 @@ pub fn policies(origins: &HashSet<String>) -> Result<Vec<ManagementEndpointSecur
                 maximum_bytes: 16 << 10,
                 query: vec![],
                 reauthorization_required: true,
+                expected_version_required: false,
                 success_event: "guard.finding.reviewed",
             },
             &origins,
@@ -120,6 +125,7 @@ pub fn policies(origins: &HashSet<String>) -> Result<Vec<ManagementEndpointSecur
                 maximum_bytes: 8 << 10,
                 query: vec![],
                 reauthorization_required: true,
+                expected_version_required: false,
                 success_event: "guard.feedback.created",
             },
             &origins,
@@ -135,6 +141,7 @@ pub fn policies(origins: &HashSet<String>) -> Result<Vec<ManagementEndpointSecur
                 maximum_bytes: 16 << 10,
                 query: vec![],
                 reauthorization_required: true,
+                expected_version_required: false,
                 success_event: "guard.policy_release.created",
             },
             &origins,
@@ -150,6 +157,7 @@ pub fn policies(origins: &HashSet<String>) -> Result<Vec<ManagementEndpointSecur
                 maximum_bytes: 0,
                 query: vec![],
                 reauthorization_required: false,
+                expected_version_required: false,
                 success_event: "guard.policy_release.listed",
             },
             &origins,
@@ -165,6 +173,7 @@ pub fn policies(origins: &HashSet<String>) -> Result<Vec<ManagementEndpointSecur
                 maximum_bytes: 1 << 10,
                 query: vec![],
                 reauthorization_required: true,
+                expected_version_required: true,
                 success_event: "guard.policy_release.activated",
             },
             &origins,
@@ -180,6 +189,7 @@ pub fn policies(origins: &HashSet<String>) -> Result<Vec<ManagementEndpointSecur
                 maximum_bytes: 0,
                 query: vec![],
                 reauthorization_required: true,
+                expected_version_required: true,
                 success_event: "guard.policy_release.deactivated",
             },
             &origins,
@@ -195,6 +205,7 @@ pub fn policies(origins: &HashSet<String>) -> Result<Vec<ManagementEndpointSecur
                 maximum_bytes: 6 << 20,
                 query: vec![],
                 reauthorization_required: true,
+                expected_version_required: false,
                 success_event: "guard.detector_release.created",
             },
             &origins,
@@ -210,6 +221,7 @@ pub fn policies(origins: &HashSet<String>) -> Result<Vec<ManagementEndpointSecur
                 maximum_bytes: 0,
                 query: vec![],
                 reauthorization_required: false,
+                expected_version_required: false,
                 success_event: "guard.detector_release.listed",
             },
             &origins,
@@ -225,6 +237,7 @@ pub fn policies(origins: &HashSet<String>) -> Result<Vec<ManagementEndpointSecur
                 maximum_bytes: 1 << 10,
                 query: vec![],
                 reauthorization_required: true,
+                expected_version_required: true,
                 success_event: "guard.detector_release.activated",
             },
             &origins,
@@ -240,6 +253,7 @@ pub fn policies(origins: &HashSet<String>) -> Result<Vec<ManagementEndpointSecur
                 maximum_bytes: 0,
                 query: vec![],
                 reauthorization_required: true,
+                expected_version_required: true,
                 success_event: "guard.detector_release.deactivated",
             },
             &origins,
@@ -263,6 +277,7 @@ struct EndpointDefinition<'a> {
     maximum_bytes: u64,
     query: Vec<&'a str>,
     reauthorization_required: bool,
+    expected_version_required: bool,
     success_event: &'a str,
 }
 
@@ -310,7 +325,7 @@ fn endpoint(
         } else {
             ManagementIdempotencyMode::Required
         },
-        expected_version_required: false,
+        expected_version_required: definition.expected_version_required,
         rate_limit: ManagementRateLimitPolicy {
             maximum_requests: if definition.method == ManagementHttpMethod::Get {
                 120
@@ -568,6 +583,20 @@ mod tests {
                 .filter(|policy| policy.method != ManagementHttpMethod::Get)
                 .all(|policy| policy.cors.require_origin
                     && policy.idempotency == ManagementIdempotencyMode::Required)
+        );
+        let version_fenced = values
+            .iter()
+            .filter(|policy| policy.expected_version_required)
+            .map(|policy| policy.id.as_str())
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            version_fenced,
+            HashSet::from([
+                POLICY_ACTIVATE,
+                POLICY_DEACTIVATE,
+                DETECTOR_ACTIVATE,
+                DETECTOR_DEACTIVATE,
+            ])
         );
     }
 

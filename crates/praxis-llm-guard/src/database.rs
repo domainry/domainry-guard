@@ -461,9 +461,9 @@ const PORTABLE_SCHEMA: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_guard_admission_expiry ON guard_admission_nonces (expires_at)",
     "CREATE TABLE IF NOT EXISTS guard_reviews (review_id VARCHAR(200) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL, idempotency_key VARCHAR(200) NOT NULL, request_fingerprint VARCHAR(64) NOT NULL, finding_id VARCHAR(200) NOT NULL UNIQUE, decision_id VARCHAR(200) NOT NULL, outcome VARCHAR(64) NOT NULL, reason TEXT NOT NULL, actor_id VARCHAR(200) NOT NULL, response_json TEXT NOT NULL, reviewed_at BIGINT NOT NULL, UNIQUE (tenant_id, idempotency_key))",
     "CREATE TABLE IF NOT EXISTS guard_feedback (feedback_id VARCHAR(200) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL, idempotency_key VARCHAR(200) NOT NULL, request_fingerprint VARCHAR(64) NOT NULL, decision_id VARCHAR(200) NOT NULL, kind VARCHAR(64) NOT NULL, actor_id VARCHAR(200) NOT NULL, response_json TEXT NOT NULL, created_at BIGINT NOT NULL, UNIQUE (tenant_id, idempotency_key))",
-    "CREATE TABLE IF NOT EXISTS guard_policy_releases (release_id VARCHAR(200) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL, payload_json TEXT NOT NULL, active BIGINT NOT NULL DEFAULT 0, rollout_percentage BIGINT NOT NULL DEFAULT 0, activated_at BIGINT, created_at BIGINT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS guard_policy_releases (release_id VARCHAR(200) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL, payload_json TEXT NOT NULL, revision BIGINT NOT NULL DEFAULT 1, active BIGINT NOT NULL DEFAULT 0, rollout_percentage BIGINT NOT NULL DEFAULT 0, activated_at BIGINT, created_at BIGINT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_guard_policy_tenant ON guard_policy_releases (tenant_id, active, created_at DESC)",
-    "CREATE TABLE IF NOT EXISTS guard_detector_releases (release_id VARCHAR(200) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL, payload_json TEXT NOT NULL, active BIGINT NOT NULL DEFAULT 0, rollout_percentage BIGINT NOT NULL DEFAULT 0, activated_at BIGINT, created_at BIGINT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS guard_detector_releases (release_id VARCHAR(200) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL, payload_json TEXT NOT NULL, revision BIGINT NOT NULL DEFAULT 1, active BIGINT NOT NULL DEFAULT 0, rollout_percentage BIGINT NOT NULL DEFAULT 0, activated_at BIGINT, created_at BIGINT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_guard_detector_tenant ON guard_detector_releases (tenant_id, active, created_at DESC)",
     "CREATE TABLE IF NOT EXISTS guard_audit_events (event_id VARCHAR(200) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL, actor_id VARCHAR(200) NOT NULL, action VARCHAR(200) NOT NULL, resource_type VARCHAR(200) NOT NULL, resource_id VARCHAR(200) NOT NULL, details_json TEXT NOT NULL, occurred_at BIGINT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_guard_audit_tenant_time ON guard_audit_events (tenant_id, occurred_at DESC)",
@@ -471,6 +471,8 @@ const PORTABLE_SCHEMA: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_guard_management_rate_limit_updated ON guard_management_rate_limit_buckets (updated_at_ms)",
     "CREATE TABLE IF NOT EXISTS guard_management_security_events (event_id VARCHAR(200) PRIMARY KEY, event VARCHAR(200) NOT NULL, tenant_id VARCHAR(200) NOT NULL, user_id VARCHAR(200) NOT NULL, authorization_revision VARCHAR(256) NOT NULL, endpoint_policy VARCHAR(200) NOT NULL, method VARCHAR(16) NOT NULL, reason VARCHAR(200) NOT NULL, origin_digest VARCHAR(64) NOT NULL, occurred_at_ms BIGINT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_guard_management_security_tenant_time ON guard_management_security_events (tenant_id, occurred_at_ms DESC)",
+    "CREATE TABLE IF NOT EXISTS guard_management_operation_receipts (receipt_id VARCHAR(200) NOT NULL UNIQUE, tenant_id VARCHAR(200) NOT NULL, user_id VARCHAR(200) NOT NULL, endpoint_policy VARCHAR(200) NOT NULL, idempotency_key_digest VARCHAR(64) NOT NULL, request_fingerprint VARCHAR(64) NOT NULL, resource_type VARCHAR(200) NOT NULL, resource_id VARCHAR(200) NOT NULL, response_json TEXT NOT NULL, created_at_ms BIGINT NOT NULL, PRIMARY KEY (tenant_id, user_id, endpoint_policy, idempotency_key_digest))",
+    "CREATE INDEX IF NOT EXISTS idx_guard_management_receipts_created ON guard_management_operation_receipts (created_at_ms)",
 ];
 
 const MYSQL_SCHEMA: &[&str] = &[
@@ -479,11 +481,12 @@ const MYSQL_SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS guard_admission_nonces (nonce VARCHAR(200) PRIMARY KEY, decision_id VARCHAR(200) NOT NULL, expires_at BIGINT NOT NULL, consumption_id VARCHAR(200), consumed_at BIGINT, revoked_at BIGINT, INDEX idx_guard_admission_expiry (expires_at))",
     "CREATE TABLE IF NOT EXISTS guard_reviews (review_id VARCHAR(200) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL, idempotency_key VARCHAR(200) NOT NULL, request_fingerprint VARCHAR(64) NOT NULL, finding_id VARCHAR(200) NOT NULL UNIQUE, decision_id VARCHAR(200) NOT NULL, outcome VARCHAR(64) NOT NULL, reason TEXT NOT NULL, actor_id VARCHAR(200) NOT NULL, response_json LONGTEXT NOT NULL, reviewed_at BIGINT NOT NULL, UNIQUE KEY uq_guard_review_idempotency (tenant_id, idempotency_key))",
     "CREATE TABLE IF NOT EXISTS guard_feedback (feedback_id VARCHAR(200) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL, idempotency_key VARCHAR(200) NOT NULL, request_fingerprint VARCHAR(64) NOT NULL, decision_id VARCHAR(200) NOT NULL, kind VARCHAR(64) NOT NULL, actor_id VARCHAR(200) NOT NULL, response_json LONGTEXT NOT NULL, created_at BIGINT NOT NULL, UNIQUE KEY uq_guard_feedback_idempotency (tenant_id, idempotency_key))",
-    "CREATE TABLE IF NOT EXISTS guard_policy_releases (release_id VARCHAR(200) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL, payload_json LONGTEXT NOT NULL, active BIGINT NOT NULL DEFAULT 0, rollout_percentage BIGINT NOT NULL DEFAULT 0, activated_at BIGINT, created_at BIGINT NOT NULL, INDEX idx_guard_policy_tenant (tenant_id, active, created_at DESC))",
-    "CREATE TABLE IF NOT EXISTS guard_detector_releases (release_id VARCHAR(200) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL, payload_json LONGTEXT NOT NULL, active BIGINT NOT NULL DEFAULT 0, rollout_percentage BIGINT NOT NULL DEFAULT 0, activated_at BIGINT, created_at BIGINT NOT NULL, INDEX idx_guard_detector_tenant (tenant_id, active, created_at DESC))",
+    "CREATE TABLE IF NOT EXISTS guard_policy_releases (release_id VARCHAR(200) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL, payload_json LONGTEXT NOT NULL, revision BIGINT NOT NULL DEFAULT 1, active BIGINT NOT NULL DEFAULT 0, rollout_percentage BIGINT NOT NULL DEFAULT 0, activated_at BIGINT, created_at BIGINT NOT NULL, INDEX idx_guard_policy_tenant (tenant_id, active, created_at DESC))",
+    "CREATE TABLE IF NOT EXISTS guard_detector_releases (release_id VARCHAR(200) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL, payload_json LONGTEXT NOT NULL, revision BIGINT NOT NULL DEFAULT 1, active BIGINT NOT NULL DEFAULT 0, rollout_percentage BIGINT NOT NULL DEFAULT 0, activated_at BIGINT, created_at BIGINT NOT NULL, INDEX idx_guard_detector_tenant (tenant_id, active, created_at DESC))",
     "CREATE TABLE IF NOT EXISTS guard_audit_events (event_id VARCHAR(200) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL, actor_id VARCHAR(200) NOT NULL, action VARCHAR(200) NOT NULL, resource_type VARCHAR(200) NOT NULL, resource_id VARCHAR(200) NOT NULL, details_json LONGTEXT NOT NULL, occurred_at BIGINT NOT NULL, INDEX idx_guard_audit_tenant_time (tenant_id, occurred_at DESC))",
     "CREATE TABLE IF NOT EXISTS guard_management_rate_limit_buckets (tenant_id VARCHAR(200) NOT NULL, user_id VARCHAR(200) NOT NULL, endpoint_policy VARCHAR(200) NOT NULL, window_started_at_ms BIGINT NOT NULL, request_count BIGINT NOT NULL, revision BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL, PRIMARY KEY (tenant_id, user_id, endpoint_policy), INDEX idx_guard_management_rate_limit_updated (updated_at_ms))",
     "CREATE TABLE IF NOT EXISTS guard_management_security_events (event_id VARCHAR(200) PRIMARY KEY, event VARCHAR(200) NOT NULL, tenant_id VARCHAR(200) NOT NULL, user_id VARCHAR(200) NOT NULL, authorization_revision VARCHAR(256) NOT NULL, endpoint_policy VARCHAR(200) NOT NULL, method VARCHAR(16) NOT NULL, reason VARCHAR(200) NOT NULL, origin_digest VARCHAR(64) NOT NULL, occurred_at_ms BIGINT NOT NULL, INDEX idx_guard_management_security_tenant_time (tenant_id, occurred_at_ms DESC))",
+    "CREATE TABLE IF NOT EXISTS guard_management_operation_receipts (receipt_id VARCHAR(200) NOT NULL UNIQUE, tenant_id VARCHAR(200) NOT NULL, user_id VARCHAR(200) NOT NULL, endpoint_policy VARCHAR(200) NOT NULL, idempotency_key_digest VARCHAR(64) NOT NULL, request_fingerprint VARCHAR(64) NOT NULL, resource_type VARCHAR(200) NOT NULL, resource_id VARCHAR(200) NOT NULL, response_json LONGTEXT NOT NULL, created_at_ms BIGINT NOT NULL, PRIMARY KEY (tenant_id, user_id, endpoint_policy, idempotency_key_digest), INDEX idx_guard_management_receipts_created (created_at_ms))",
 ];
 
 #[cfg(test)]
@@ -562,15 +565,22 @@ mod tests {
             .as_nanos();
         let release_id = format!("database-contract-{suffix}");
         let tenant_id = format!("database-contract-tenant-{suffix}");
+        let idempotency_key_digest = hex::encode(sha2::Sha256::digest(release_id.as_bytes()));
+        let request_fingerprint = hex::encode(sha2::Sha256::digest(tenant_id.as_bytes()));
         store
-            .insert_release(
+            .insert_release_idempotent(
                 "policy_release",
                 &release_id,
                 &tenant_id,
                 &ContractRelease {
                     marker: release_id.clone(),
                 },
-                "database-contract",
+                crate::store::ManagementWriteContext {
+                    user_id: "database-contract",
+                    endpoint_policy: "guard.policy_release.create",
+                    idempotency_key_digest: &idempotency_key_digest,
+                    request_fingerprint: &request_fingerprint,
+                },
                 i64::try_from(suffix).unwrap_or(i64::MAX),
             )
             .await

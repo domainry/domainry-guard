@@ -83,15 +83,32 @@ pub struct StoredFeedback {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredRelease<T> {
     pub payload: T,
+    pub revision: i64,
     pub active: bool,
     pub rollout_percentage: i32,
     pub activated_at: i64,
 }
 
+pub struct ManagementWriteContext<'a> {
+    pub user_id: &'a str,
+    pub endpoint_policy: &'a str,
+    pub idempotency_key_digest: &'a str,
+    pub request_fingerprint: &'a str,
+}
+
+pub enum ManagementWriteResult<T> {
+    Applied(T),
+    Replayed(T),
+    IdempotencyConflict,
+    NotFound,
+    VersionConflict,
+}
+
 pub struct ReleaseStateChange<'a> {
     pub active: bool,
     pub rollout_percentage: i32,
-    pub actor_id: &'a str,
+    pub expected_revision: i64,
+    pub management: ManagementWriteContext<'a>,
     pub occurred_at: i64,
 }
 
@@ -679,18 +696,42 @@ impl Store {
         database(transaction.commit().await)
     }
 
-    pub async fn insert_release<T: Serialize>(
+    pub async fn insert_release_idempotent<T: Serialize + DeserializeOwned>(
         &self,
         kind: &str,
         release_id: &str,
         tenant_id: &str,
         payload: &T,
-        actor_id: &str,
+        management: ManagementWriteContext<'_>,
         created_at: i64,
-    ) -> Result<()> {
+    ) -> Result<ManagementWriteResult<T>> {
         let table = release_table(kind)?;
         let payload = json_text(payload)?;
         let mut transaction = database(self.database.pool().begin().await)?;
+        match reserve_management_receipt::<T>(
+            &mut transaction,
+            self.database.dialect(),
+            tenant_id,
+            &management,
+            ManagementReceiptPayload {
+                resource_type: kind,
+                resource_id: release_id,
+                response_json: &payload,
+                created_at,
+            },
+        )
+        .await?
+        {
+            ReceiptReservation::Reserved => {}
+            ReceiptReservation::Replayed(response) => {
+                database(transaction.commit().await)?;
+                return Ok(ManagementWriteResult::Replayed(response));
+            }
+            ReceiptReservation::Conflict => {
+                database(transaction.rollback().await)?;
+                return Ok(ManagementWriteResult::IdempotencyConflict);
+            }
+        }
         let sql = self.sql(&format!(
             "INSERT INTO {table} (release_id, tenant_id, payload_json, created_at) VALUES (?, ?, ?, ?)"
         ));
@@ -698,7 +739,7 @@ impl Store {
             sqlx::query(AssertSqlSafe(sql))
                 .bind(release_id)
                 .bind(tenant_id)
-                .bind(payload)
+                .bind(&payload)
                 .bind(created_at)
                 .execute(&mut *transaction)
                 .await,
@@ -709,7 +750,7 @@ impl Store {
             self.database.dialect(),
             AuditEvent {
                 tenant_id,
-                actor_id,
+                actor_id: management.user_id,
                 action: &action,
                 resource_type: kind,
                 resource_id: release_id,
@@ -718,7 +759,8 @@ impl Store {
             },
         )
         .await?;
-        database(transaction.commit().await)
+        database(transaction.commit().await)?;
+        Ok(ManagementWriteResult::Applied(json_decode(&payload)?))
     }
 
     pub async fn release<T: DeserializeOwned>(
@@ -729,7 +771,7 @@ impl Store {
     ) -> Result<Option<StoredRelease<T>>> {
         let table = release_table(kind)?;
         let sql = self.sql(&format!(
-            "SELECT payload_json, active, rollout_percentage, COALESCE(activated_at, 0) FROM {table} WHERE tenant_id = ? AND release_id = ?"
+            "SELECT payload_json, revision, active, rollout_percentage, COALESCE(activated_at, 0) FROM {table} WHERE tenant_id = ? AND release_id = ?"
         ));
         let row = database(
             sqlx::query(AssertSqlSafe(sql))
@@ -749,7 +791,7 @@ impl Store {
     ) -> Result<Vec<StoredRelease<T>>> {
         let table = release_table(kind)?;
         let sql = self.sql(&format!(
-            "SELECT payload_json, active, rollout_percentage, COALESCE(activated_at, 0) FROM {table} WHERE tenant_id = ? AND (? = 0 OR active = 1) ORDER BY created_at DESC"
+            "SELECT payload_json, revision, active, rollout_percentage, COALESCE(activated_at, 0) FROM {table} WHERE tenant_id = ? AND (? = 0 OR active = 1) ORDER BY created_at DESC"
         ));
         let rows = database(
             sqlx::query(AssertSqlSafe(sql))
@@ -761,45 +803,110 @@ impl Store {
         rows.into_iter().map(decode_release).collect()
     }
 
-    pub async fn set_release_active<T: DeserializeOwned>(
+    pub async fn set_release_active_idempotent<T: Serialize + DeserializeOwned>(
         &self,
         kind: &str,
         tenant_id: &str,
         release_id: &str,
         change: ReleaseStateChange<'_>,
-    ) -> Result<Option<StoredRelease<T>>> {
+    ) -> Result<ManagementWriteResult<StoredRelease<T>>> {
         let table = release_table(kind)?;
+        let mut transaction = database(self.database.pool().begin().await)?;
+        if let Some(receipt) = load_management_receipt::<StoredRelease<T>>(
+            &mut transaction,
+            self.database.dialect(),
+            tenant_id,
+            &change.management,
+        )
+        .await?
+        {
+            database(transaction.commit().await)?;
+            return Ok(
+                if receipt.request_fingerprint == change.management.request_fingerprint {
+                    ManagementWriteResult::Replayed(receipt.response)
+                } else {
+                    ManagementWriteResult::IdempotencyConflict
+                },
+            );
+        }
+        let select = self.database.dialect().render(&format!(
+            "SELECT payload_json, revision, active, rollout_percentage, COALESCE(activated_at, 0) FROM {table} WHERE tenant_id = ? AND release_id = ?"
+        ));
+        let row = database(
+            sqlx::query(AssertSqlSafe(select))
+                .bind(tenant_id)
+                .bind(release_id)
+                .fetch_optional(&mut *transaction)
+                .await,
+        )?;
+        let Some(row) = row else {
+            database(transaction.rollback().await)?;
+            return Ok(ManagementWriteResult::NotFound);
+        };
+        let stored = decode_release::<T>(row)?;
+        if stored.revision != change.expected_revision {
+            database(transaction.rollback().await)?;
+            return Ok(ManagementWriteResult::VersionConflict);
+        }
+        let next_revision = stored
+            .revision
+            .checked_add(1)
+            .filter(|_| stored.revision > 0)
+            .ok_or_else(|| anyhow!("Guard release revision is invalid"))?;
         let active_value = if change.active { 1_i64 } else { 0_i64 };
         let activated_at = change.active.then_some(change.occurred_at);
-        let mut transaction = database(self.database.pool().begin().await)?;
+        let response = StoredRelease {
+            payload: stored.payload,
+            revision: next_revision,
+            active: change.active,
+            rollout_percentage: change.rollout_percentage,
+            activated_at: activated_at.unwrap_or_default(),
+        };
+        let response_json = json_text(&response)?;
+        match reserve_management_receipt::<StoredRelease<T>>(
+            &mut transaction,
+            self.database.dialect(),
+            tenant_id,
+            &change.management,
+            ManagementReceiptPayload {
+                resource_type: kind,
+                resource_id: release_id,
+                response_json: &response_json,
+                created_at: change.occurred_at,
+            },
+        )
+        .await?
+        {
+            ReceiptReservation::Reserved => {}
+            ReceiptReservation::Replayed(response) => {
+                database(transaction.commit().await)?;
+                return Ok(ManagementWriteResult::Replayed(response));
+            }
+            ReceiptReservation::Conflict => {
+                database(transaction.rollback().await)?;
+                return Ok(ManagementWriteResult::IdempotencyConflict);
+            }
+        }
         let sql = self.sql(&format!(
-            "UPDATE {table} SET active = ?, rollout_percentage = ?, activated_at = ? WHERE tenant_id = ? AND release_id = ?"
+            "UPDATE {table} SET active = ?, rollout_percentage = ?, activated_at = ?, revision = ? WHERE tenant_id = ? AND release_id = ? AND revision = ?"
         ));
         let updated = database(
             sqlx::query(AssertSqlSafe(sql))
                 .bind(active_value)
                 .bind(i64::from(change.rollout_percentage))
                 .bind(activated_at)
+                .bind(response.revision)
                 .bind(tenant_id)
                 .bind(release_id)
+                .bind(change.expected_revision)
                 .execute(&mut *transaction)
                 .await,
         )?
         .rows_affected();
         if updated == 0 {
             database(transaction.rollback().await)?;
-            return Ok(None);
+            return Ok(ManagementWriteResult::VersionConflict);
         }
-        let sql = self.sql(&format!(
-            "SELECT payload_json FROM {table} WHERE tenant_id = ? AND release_id = ?"
-        ));
-        let payload: String = database(
-            sqlx::query_scalar(AssertSqlSafe(sql))
-                .bind(tenant_id)
-                .bind(release_id)
-                .fetch_one(&mut *transaction)
-                .await,
-        )?;
         let action = if change.active {
             format!("{kind}.activated")
         } else {
@@ -810,22 +917,21 @@ impl Store {
             self.database.dialect(),
             AuditEvent {
                 tenant_id,
-                actor_id: change.actor_id,
+                actor_id: change.management.user_id,
                 action: &action,
                 resource_type: kind,
                 resource_id: release_id,
-                details: serde_json::json!({"rollout_percentage": change.rollout_percentage}),
+                details: serde_json::json!({
+                    "rollout_percentage": change.rollout_percentage,
+                    "previous_revision": change.expected_revision,
+                    "revision": response.revision,
+                }),
                 occurred_at: change.occurred_at,
             },
         )
         .await?;
         database(transaction.commit().await)?;
-        Ok(Some(StoredRelease {
-            payload: json_decode(&payload)?,
-            active: change.active,
-            rollout_percentage: change.rollout_percentage,
-            activated_at: activated_at.unwrap_or_default(),
-        }))
+        Ok(ManagementWriteResult::Applied(response))
     }
 
     pub async fn monitoring_snapshot(&self) -> Result<MonitoringSnapshot> {
@@ -887,14 +993,105 @@ fn decode_stored_review(row: Option<AnyRow>) -> Result<Option<StoredReview>> {
 
 fn decode_release<T: DeserializeOwned>(row: AnyRow) -> Result<StoredRelease<T>> {
     let payload: String = column(&row, 0)?;
-    let active: i64 = column(&row, 1)?;
-    let rollout_percentage: i64 = column(&row, 2)?;
+    let active: i64 = column(&row, 2)?;
+    let rollout_percentage: i64 = column(&row, 3)?;
     Ok(StoredRelease {
         payload: json_decode(&payload)?,
+        revision: column(&row, 1)?,
         active: active == 1,
         rollout_percentage: i32::try_from(rollout_percentage)?,
-        activated_at: column(&row, 3)?,
+        activated_at: column(&row, 4)?,
     })
+}
+
+struct StoredManagementReceipt<T> {
+    receipt_id: String,
+    request_fingerprint: String,
+    response: T,
+}
+
+enum ReceiptReservation<T> {
+    Reserved,
+    Replayed(T),
+    Conflict,
+}
+
+struct ManagementReceiptPayload<'a> {
+    resource_type: &'a str,
+    resource_id: &'a str,
+    response_json: &'a str,
+    created_at: i64,
+}
+
+async fn reserve_management_receipt<T: DeserializeOwned>(
+    transaction: &mut Transaction<'_, Any>,
+    dialect: DatabaseDialect,
+    tenant_id: &str,
+    management: &ManagementWriteContext<'_>,
+    payload: ManagementReceiptPayload<'_>,
+) -> Result<ReceiptReservation<T>> {
+    let receipt_id = new_id("management_receipt")?;
+    let insert = match dialect {
+        DatabaseDialect::MySql => "INSERT INTO guard_management_operation_receipts (receipt_id, tenant_id, user_id, endpoint_policy, idempotency_key_digest, request_fingerprint, resource_type, resource_id, response_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE receipt_id = receipt_id".to_owned(),
+        DatabaseDialect::Sqlite | DatabaseDialect::Postgres => dialect.render(
+            "INSERT INTO guard_management_operation_receipts (receipt_id, tenant_id, user_id, endpoint_policy, idempotency_key_digest, request_fingerprint, resource_type, resource_id, response_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (tenant_id, user_id, endpoint_policy, idempotency_key_digest) DO NOTHING",
+        ),
+    };
+    database(
+        sqlx::query(AssertSqlSafe(insert))
+            .bind(&receipt_id)
+            .bind(tenant_id)
+            .bind(management.user_id)
+            .bind(management.endpoint_policy)
+            .bind(management.idempotency_key_digest)
+            .bind(management.request_fingerprint)
+            .bind(payload.resource_type)
+            .bind(payload.resource_id)
+            .bind(payload.response_json)
+            .bind(payload.created_at)
+            .execute(&mut **transaction)
+            .await,
+    )?;
+    let stored = load_management_receipt::<T>(transaction, dialect, tenant_id, management)
+        .await?
+        .ok_or_else(|| anyhow!("Guard management operation receipt is unavailable"))?;
+    if stored.receipt_id == receipt_id {
+        return Ok(ReceiptReservation::Reserved);
+    }
+    if stored.request_fingerprint == management.request_fingerprint {
+        Ok(ReceiptReservation::Replayed(stored.response))
+    } else {
+        Ok(ReceiptReservation::Conflict)
+    }
+}
+
+async fn load_management_receipt<T: DeserializeOwned>(
+    transaction: &mut Transaction<'_, Any>,
+    dialect: DatabaseDialect,
+    tenant_id: &str,
+    management: &ManagementWriteContext<'_>,
+) -> Result<Option<StoredManagementReceipt<T>>> {
+    let select = dialect.render(
+        "SELECT receipt_id, request_fingerprint, response_json FROM guard_management_operation_receipts WHERE tenant_id = ? AND user_id = ? AND endpoint_policy = ? AND idempotency_key_digest = ?",
+    );
+    let row = database(
+        sqlx::query(AssertSqlSafe(select))
+            .bind(tenant_id)
+            .bind(management.user_id)
+            .bind(management.endpoint_policy)
+            .bind(management.idempotency_key_digest)
+            .fetch_optional(&mut **transaction)
+            .await,
+    )?;
+    row.map(|row| {
+        let response_json: String = column(&row, 2)?;
+        Ok(StoredManagementReceipt {
+            receipt_id: column(&row, 0)?,
+            request_fingerprint: column(&row, 1)?,
+            response: json_decode(&response_json)?,
+        })
+    })
+    .transpose()
 }
 
 fn finding_from_decision(decision: ConversationMessageDecision) -> SecurityFinding {
@@ -1068,15 +1265,22 @@ mod tests {
     #[tokio::test]
     async fn release_read_and_activation_are_tenant_scoped() {
         let (directory, store, pool) = test_store("release-tenant").await;
+        let idempotency_key_digest = "a".repeat(64);
+        let request_fingerprint = "b".repeat(64);
         store
-            .insert_release(
+            .insert_release_idempotent(
                 "policy_release",
                 "release-1",
                 "tenant-a",
                 &TestRelease {
                     name: "policy-a".to_owned(),
                 },
-                "user-admin",
+                ManagementWriteContext {
+                    user_id: "user-admin",
+                    endpoint_policy: "guard.policy_release.create",
+                    idempotency_key_digest: &idempotency_key_digest,
+                    request_fingerprint: &request_fingerprint,
+                },
                 1_765_000_000_000,
             )
             .await
@@ -1089,23 +1293,31 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(
+        let other_idempotency_key_digest = "c".repeat(64);
+        let other_request_fingerprint = "d".repeat(64);
+        assert!(matches!(
             store
-                .set_release_active::<TestRelease>(
+                .set_release_active_idempotent::<TestRelease>(
                     "policy_release",
                     "tenant-b",
                     "release-1",
                     ReleaseStateChange {
                         active: true,
                         rollout_percentage: 100,
-                        actor_id: "user-attacker",
+                        expected_revision: 1,
+                        management: ManagementWriteContext {
+                            user_id: "user-attacker",
+                            endpoint_policy: "guard.policy_release.activate",
+                            idempotency_key_digest: &other_idempotency_key_digest,
+                            request_fingerprint: &other_request_fingerprint,
+                        },
                         occurred_at: 1_765_000_000_100,
                     },
                 )
                 .await
-                .unwrap()
-                .is_none()
-        );
+                .unwrap(),
+            ManagementWriteResult::NotFound
+        ));
 
         let release = store
             .release::<TestRelease>("policy_release", "tenant-a", "release-1")
@@ -1114,6 +1326,160 @@ mod tests {
             .unwrap();
         assert_eq!(release.payload.name, "policy-a");
         assert!(!release.active);
+        drop(store);
+        pool.close().await;
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn management_release_writes_are_idempotent_and_version_fenced() {
+        let (directory, store, pool) = test_store("management-release").await;
+        let create_key = "1".repeat(64);
+        let create_fingerprint = "2".repeat(64);
+        let create = || ManagementWriteContext {
+            user_id: "user-admin",
+            endpoint_policy: "guard.policy_release.create",
+            idempotency_key_digest: &create_key,
+            request_fingerprint: &create_fingerprint,
+        };
+        assert!(matches!(
+            store
+                .insert_release_idempotent(
+                    "policy_release",
+                    "release-original",
+                    "tenant-a",
+                    &TestRelease {
+                        name: "original".to_owned(),
+                    },
+                    create(),
+                    1_765_000_000_000,
+                )
+                .await
+                .unwrap(),
+            ManagementWriteResult::Applied(TestRelease { name }) if name == "original"
+        ));
+        assert!(matches!(
+            store
+                .insert_release_idempotent(
+                    "policy_release",
+                    "release-retry-generated-another-id",
+                    "tenant-a",
+                    &TestRelease {
+                        name: "retry-generated-another-response".to_owned(),
+                    },
+                    create(),
+                    1_765_000_000_100,
+                )
+                .await
+                .unwrap(),
+            ManagementWriteResult::Replayed(TestRelease { name }) if name == "original"
+        ));
+        let changed_fingerprint = "3".repeat(64);
+        assert!(matches!(
+            store
+                .insert_release_idempotent(
+                    "policy_release",
+                    "release-conflict",
+                    "tenant-a",
+                    &TestRelease {
+                        name: "changed".to_owned(),
+                    },
+                    ManagementWriteContext {
+                        user_id: "user-admin",
+                        endpoint_policy: "guard.policy_release.create",
+                        idempotency_key_digest: &create_key,
+                        request_fingerprint: &changed_fingerprint,
+                    },
+                    1_765_000_000_200,
+                )
+                .await
+                .unwrap(),
+            ManagementWriteResult::IdempotencyConflict
+        ));
+
+        let activate_key = "4".repeat(64);
+        let activate_fingerprint = "5".repeat(64);
+        let activate = || ReleaseStateChange {
+            active: true,
+            rollout_percentage: 100,
+            expected_revision: 1,
+            management: ManagementWriteContext {
+                user_id: "user-admin",
+                endpoint_policy: "guard.policy_release.activate",
+                idempotency_key_digest: &activate_key,
+                request_fingerprint: &activate_fingerprint,
+            },
+            occurred_at: 1_765_000_000_300,
+        };
+        assert!(matches!(
+            store
+                .set_release_active_idempotent::<TestRelease>(
+                    "policy_release",
+                    "tenant-a",
+                    "release-original",
+                    activate(),
+                )
+                .await
+                .unwrap(),
+            ManagementWriteResult::Applied(StoredRelease {
+                revision: 2,
+                active: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            store
+                .set_release_active_idempotent::<TestRelease>(
+                    "policy_release",
+                    "tenant-a",
+                    "release-original",
+                    activate(),
+                )
+                .await
+                .unwrap(),
+            ManagementWriteResult::Replayed(StoredRelease {
+                revision: 2,
+                active: true,
+                ..
+            })
+        ));
+        let stale_key = "6".repeat(64);
+        let stale_fingerprint = "7".repeat(64);
+        assert!(matches!(
+            store
+                .set_release_active_idempotent::<TestRelease>(
+                    "policy_release",
+                    "tenant-a",
+                    "release-original",
+                    ReleaseStateChange {
+                        active: false,
+                        rollout_percentage: 0,
+                        expected_revision: 1,
+                        management: ManagementWriteContext {
+                            user_id: "user-admin",
+                            endpoint_policy: "guard.policy_release.deactivate",
+                            idempotency_key_digest: &stale_key,
+                            request_fingerprint: &stale_fingerprint,
+                        },
+                        occurred_at: 1_765_000_000_400,
+                    },
+                )
+                .await
+                .unwrap(),
+            ManagementWriteResult::VersionConflict
+        ));
+        assert!(
+            store
+                .release::<TestRelease>(
+                    "policy_release",
+                    "tenant-a",
+                    "release-retry-generated-another-id",
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+
         drop(store);
         pool.close().await;
         std::fs::remove_dir_all(directory).unwrap();

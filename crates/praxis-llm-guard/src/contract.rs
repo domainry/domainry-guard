@@ -152,6 +152,7 @@ pub struct PolicyRelease {
     pub definition: PolicyReleaseDefinition,
     pub key_id: String,
     pub signature: String,
+    pub revision: i64,
     pub active: bool,
     pub rollout_percentage: i32,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -274,6 +275,7 @@ pub struct DetectorRelease {
     pub definition: DetectorReleaseDefinition,
     pub key_id: String,
     pub signature: String,
+    pub revision: i64,
     pub active: bool,
     pub rollout_percentage: i32,
     #[serde(default, skip_serializing_if = "is_zero")]

@@ -14,7 +14,7 @@ use crate::{
     error::{AppError, AppResult},
     management,
     management_security::{ManagementSecurity, TransportRejectionObserver},
-    service::Service,
+    service::{ManagementCommand, Service},
 };
 use anyhow::Result;
 use axum::{
@@ -23,7 +23,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{
         HeaderMap, HeaderValue, Method, Request, StatusCode,
-        header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN},
+        header::{AUTHORIZATION, CONTENT_TYPE, ETAG, IF_MATCH, ORIGIN},
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -570,9 +570,10 @@ async fn create_policy_release(
     Extension(policy): Extension<ManagementPolicy>,
     headers: HeaderMap,
     Json(input): Json<CreatePolicyReleaseBody>,
-) -> AppResult<(StatusCode, Json<crate::contract::PolicyRelease>)> {
+) -> AppResult<(StatusCode, HeaderMap, Json<crate::contract::PolicyRelease>)> {
     let principal =
         authorize_management(&state, &headers, &policy, HumanOperation::PolicyCreate).await?;
+    let command = management_command(&headers, &policy, false)?;
     let input = CreatePolicyReleaseRequest {
         policy_id: input.policy_id,
         tenant_id: principal.tenant_id,
@@ -583,9 +584,11 @@ async fn create_policy_release(
         dispositions: input.dispositions,
         actor_id: principal.user_id,
     };
+    let release = state.service.create_policy_release(input, command).await?;
     Ok((
         StatusCode::CREATED,
-        Json(state.service.create_policy_release(input).await?),
+        release_version_headers(release.revision)?,
+        Json(release),
     ))
 }
 
@@ -610,14 +613,15 @@ async fn activate_policy_release(
     headers: HeaderMap,
     Path(release_id): Path<String>,
     Json(input): Json<ActivateReleaseBody>,
-) -> AppResult<Json<crate::contract::PolicyRelease>> {
+) -> AppResult<(HeaderMap, Json<crate::contract::PolicyRelease>)> {
     let principal =
         authorize_management(&state, &headers, &policy, HumanOperation::PolicyActivate).await?;
     let input = ActivatePolicyReleaseRequest {
         rollout_percentage: input.rollout_percentage,
         actor_id: principal.user_id.clone(),
     };
-    state
+    let command = management_command(&headers, &policy, true)?;
+    let release = state
         .service
         .set_policy_release_active(
             &principal.tenant_id,
@@ -625,15 +629,16 @@ async fn activate_policy_release(
             true,
             input.rollout_percentage,
             &input.actor_id,
+            command,
         )
         .await?
-        .map(Json)
         .ok_or_else(|| {
             AppError::not_found(
                 "guard.policy_release_not_found",
                 "Policy release was not found",
             )
-        })
+        })?;
+    Ok((release_version_headers(release.revision)?, Json(release)))
 }
 
 async fn deactivate_policy_release(
@@ -641,23 +646,31 @@ async fn deactivate_policy_release(
     Extension(policy): Extension<ManagementPolicy>,
     headers: HeaderMap,
     Path(release_id): Path<String>,
-) -> AppResult<Json<crate::contract::PolicyRelease>> {
+) -> AppResult<(HeaderMap, Json<crate::contract::PolicyRelease>)> {
     let principal =
         authorize_management(&state, &headers, &policy, HumanOperation::PolicyDeactivate).await?;
     let input = DeactivatePolicyReleaseRequest {
         actor_id: principal.user_id.clone(),
     };
-    state
+    let command = management_command(&headers, &policy, true)?;
+    let release = state
         .service
-        .set_policy_release_active(&principal.tenant_id, &release_id, false, 0, &input.actor_id)
+        .set_policy_release_active(
+            &principal.tenant_id,
+            &release_id,
+            false,
+            0,
+            &input.actor_id,
+            command,
+        )
         .await?
-        .map(Json)
         .ok_or_else(|| {
             AppError::not_found(
                 "guard.policy_release_not_found",
                 "Policy release was not found",
             )
-        })
+        })?;
+    Ok((release_version_headers(release.revision)?, Json(release)))
 }
 
 async fn create_detector_release(
@@ -665,9 +678,14 @@ async fn create_detector_release(
     Extension(policy): Extension<ManagementPolicy>,
     headers: HeaderMap,
     Json(input): Json<CreateDetectorReleaseBody>,
-) -> AppResult<(StatusCode, Json<crate::contract::DetectorRelease>)> {
+) -> AppResult<(
+    StatusCode,
+    HeaderMap,
+    Json<crate::contract::DetectorRelease>,
+)> {
     let principal =
         authorize_management(&state, &headers, &policy, HumanOperation::DetectorCreate).await?;
+    let command = management_command(&headers, &policy, false)?;
     let input = CreateDetectorReleaseRequest {
         detector_id: input.detector_id,
         tenant_id: principal.tenant_id,
@@ -680,9 +698,14 @@ async fn create_detector_release(
         rules: input.rules,
         actor_id: principal.user_id,
     };
+    let release = state
+        .service
+        .create_detector_release(input, command)
+        .await?;
     Ok((
         StatusCode::CREATED,
-        Json(state.service.create_detector_release(input).await?),
+        release_version_headers(release.revision)?,
+        Json(release),
     ))
 }
 
@@ -707,14 +730,15 @@ async fn activate_detector_release(
     headers: HeaderMap,
     Path(release_id): Path<String>,
     Json(input): Json<ActivateReleaseBody>,
-) -> AppResult<Json<crate::contract::DetectorRelease>> {
+) -> AppResult<(HeaderMap, Json<crate::contract::DetectorRelease>)> {
     let principal =
         authorize_management(&state, &headers, &policy, HumanOperation::DetectorActivate).await?;
     let input = ActivatePolicyReleaseRequest {
         rollout_percentage: input.rollout_percentage,
         actor_id: principal.user_id.clone(),
     };
-    state
+    let command = management_command(&headers, &policy, true)?;
+    let release = state
         .service
         .set_detector_release_active(
             &principal.tenant_id,
@@ -722,15 +746,16 @@ async fn activate_detector_release(
             true,
             input.rollout_percentage,
             &input.actor_id,
+            command,
         )
         .await?
-        .map(Json)
         .ok_or_else(|| {
             AppError::not_found(
                 "guard.detector_release_not_found",
                 "Detector release was not found",
             )
-        })
+        })?;
+    Ok((release_version_headers(release.revision)?, Json(release)))
 }
 
 async fn deactivate_detector_release(
@@ -738,7 +763,7 @@ async fn deactivate_detector_release(
     Extension(policy): Extension<ManagementPolicy>,
     headers: HeaderMap,
     Path(release_id): Path<String>,
-) -> AppResult<Json<crate::contract::DetectorRelease>> {
+) -> AppResult<(HeaderMap, Json<crate::contract::DetectorRelease>)> {
     let principal = authorize_management(
         &state,
         &headers,
@@ -749,17 +774,25 @@ async fn deactivate_detector_release(
     let input = DeactivatePolicyReleaseRequest {
         actor_id: principal.user_id.clone(),
     };
-    state
+    let command = management_command(&headers, &policy, true)?;
+    let release = state
         .service
-        .set_detector_release_active(&principal.tenant_id, &release_id, false, 0, &input.actor_id)
+        .set_detector_release_active(
+            &principal.tenant_id,
+            &release_id,
+            false,
+            0,
+            &input.actor_id,
+            command,
+        )
         .await?
-        .map(Json)
         .ok_or_else(|| {
             AppError::not_found(
                 "guard.detector_release_not_found",
                 "Detector release was not found",
             )
-        })
+        })?;
+    Ok((release_version_headers(release.revision)?, Json(release)))
 }
 
 async fn authorize_management(
@@ -860,6 +893,56 @@ fn require_body_idempotency_match(headers: &HeaderMap, body_key: &str) -> AppRes
         ));
     }
     Ok(())
+}
+
+fn management_command(
+    headers: &HeaderMap,
+    policy: &ManagementPolicy,
+    expected_revision_required: bool,
+) -> AppResult<ManagementCommand> {
+    let idempotency_key = unique_header(headers, "idempotency-key")
+        .ok_or_else(|| AppError::bad_request("Idempotency-Key header is required"))?;
+    let expected_revision = if expected_revision_required {
+        Some(expected_revision(headers)?)
+    } else {
+        None
+    };
+    Ok(ManagementCommand {
+        endpoint_policy: policy.get().id.clone(),
+        idempotency_key: idempotency_key.to_owned(),
+        expected_revision,
+    })
+}
+
+fn expected_revision(headers: &HeaderMap) -> AppResult<i64> {
+    let value = unique_header(headers, IF_MATCH.as_str())
+        .ok_or_else(|| AppError::bad_request("If-Match header is required"))?;
+    let Some(value) = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+    else {
+        return Err(AppError::bad_request(
+            "If-Match must be a strong quoted release revision",
+        ));
+    };
+    if value.is_empty() || value.len() > 19 || value.starts_with('0') {
+        return Err(AppError::bad_request(
+            "If-Match release revision is invalid",
+        ));
+    }
+    value
+        .parse::<i64>()
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| AppError::bad_request("If-Match release revision is invalid"))
+}
+
+fn release_version_headers(revision: i64) -> AppResult<HeaderMap> {
+    let value = HeaderValue::from_str(&format!("\"{revision}\""))
+        .map_err(|_| AppError::internal("release revision header is invalid"))?;
+    let mut headers = HeaderMap::new();
+    headers.insert(ETAG, value);
+    Ok(headers)
 }
 
 async fn authorize_human_token(
@@ -1114,6 +1197,41 @@ mod tests {
             HeaderValue::from_bytes(b"Bearer \xff").expect("header bytes"),
         );
         assert!(unique_header(&invalid, AUTHORIZATION.as_str()).is_none());
+    }
+
+    #[test]
+    fn release_revision_uses_strong_positive_decimal_etags() {
+        for (value, expected) in [("\"1\"", 1_i64), ("\"9223372036854775807\"", i64::MAX)] {
+            let mut headers = HeaderMap::new();
+            headers.insert(IF_MATCH, HeaderValue::from_static(value));
+            assert_eq!(expected_revision(&headers).unwrap(), expected);
+            assert_eq!(
+                release_version_headers(expected)
+                    .unwrap()
+                    .get(ETAG)
+                    .unwrap(),
+                value
+            );
+        }
+
+        for value in [
+            "1",
+            "W/\"1\"",
+            "\"0\"",
+            "\"01\"",
+            "\"-1\"",
+            "\"9223372036854775808\"",
+            "\"1\", \"2\"",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(IF_MATCH, HeaderValue::from_static(value));
+            assert!(expected_revision(&headers).is_err(), "accepted {value}");
+        }
+
+        let mut duplicate = HeaderMap::new();
+        duplicate.append(IF_MATCH, HeaderValue::from_static("\"1\""));
+        duplicate.append(IF_MATCH, HeaderValue::from_static("\"1\""));
+        assert!(expected_revision(&duplicate).is_err());
     }
 
     #[test]
