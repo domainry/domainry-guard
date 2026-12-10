@@ -1171,7 +1171,7 @@ checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
 name = "praxis-llm-guard"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1181,6 +1181,7 @@ dependencies = [
  "hex",
  "libc",
  "praxis-llm-guard-admission",
+ "praxis-protocol",
  "regex",
  "reqwest",
  "serde",
@@ -1206,6 +1207,19 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "praxis-protocol"
+version = "9.5.0"
+source = "git+https://github.com/domainry/praxis-protocol.git?tag=v9.5.0#2518e39f860b628b22f1e8e208b4ce5ca27ada3a"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "url",
 ]
 
 [[package]]

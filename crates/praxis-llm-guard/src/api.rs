@@ -12,25 +12,29 @@ use crate::{
         RiskDispositions, RiskThresholds, SimulateConversationMessageRequest,
     },
     error::{AppError, AppResult},
+    management,
+    management_security::{ManagementSecurity, TransportRejectionObserver},
     service::Service,
 };
+use anyhow::Result;
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::{Body, to_bytes},
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{
         HeaderMap, HeaderValue, Method, Request, StatusCode,
-        header::{
-            ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
-            ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_REQUEST_HEADERS,
-            ACCESS_CONTROL_REQUEST_METHOD, AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, VARY,
-        },
+        header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN},
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use praxis_protocol::management_axum::{
+    ManagementHttpHooks, ManagementPolicy, ManagementRouter,
+    bearer_token as management_bearer_token,
+};
 use serde::{Deserialize, de};
+use sha2::{Digest, Sha256};
 use std::{collections::HashSet, fmt, sync::Arc};
 
 const SUBJECT_TOKEN_HEADER: &str = "x-praxis-subject-token";
@@ -40,6 +44,7 @@ const MAX_REQUEST_BODY_BYTES: usize = 6 << 20;
 struct AppState {
     service: Arc<Service>,
     authenticator: Arc<Authenticator>,
+    management_security: Arc<ManagementSecurity>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -132,8 +137,80 @@ struct SimulateMessageBody {
     contract_version: String,
     scenario_id: String,
     message: EvaluateMessageBody,
-    policy: PolicyReleaseDefinition,
-    detector: DetectorReleaseDefinition,
+    policy: SimulationPolicyBody,
+    detector: SimulationDetectorBody,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimulationPolicyBody {
+    contract_version: String,
+    release_id: String,
+    policy_id: String,
+    #[serde(default)]
+    organization_id: String,
+    #[serde(default)]
+    role_key: String,
+    #[serde(default)]
+    source: Option<MessageSource>,
+    priority: i32,
+    dispositions: RiskDispositions,
+    created_at: i64,
+}
+
+impl SimulationPolicyBody {
+    fn bind(self, tenant_id: &str) -> PolicyReleaseDefinition {
+        PolicyReleaseDefinition {
+            contract_version: self.contract_version,
+            release_id: self.release_id,
+            policy_id: self.policy_id,
+            tenant_id: tenant_id.to_owned(),
+            organization_id: self.organization_id,
+            role_key: self.role_key,
+            source: self.source,
+            priority: self.priority,
+            dispositions: self.dispositions,
+            created_at: self.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimulationDetectorBody {
+    contract_version: String,
+    release_id: String,
+    detector_id: String,
+    #[serde(default)]
+    organization_id: String,
+    #[serde(default)]
+    role_key: String,
+    #[serde(default)]
+    source: Option<MessageSource>,
+    priority: i32,
+    aggregation: RiskAggregation,
+    thresholds: RiskThresholds,
+    rules: Vec<DetectorRuleDefinition>,
+    created_at: i64,
+}
+
+impl SimulationDetectorBody {
+    fn bind(self, tenant_id: &str) -> DetectorReleaseDefinition {
+        DetectorReleaseDefinition {
+            contract_version: self.contract_version,
+            release_id: self.release_id,
+            detector_id: self.detector_id,
+            tenant_id: tenant_id.to_owned(),
+            organization_id: self.organization_id,
+            role_key: self.role_key,
+            source: self.source,
+            priority: self.priority,
+            aggregation: self.aggregation,
+            thresholds: self.thresholds,
+            rules: self.rules,
+            created_at: self.created_at,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,69 +277,49 @@ struct ActivateReleaseBody {
     rollout_percentage: i32,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DeactivateReleaseBody {}
-
 pub fn router(
     service: Arc<Service>,
     authenticator: Arc<Authenticator>,
+    management_security: Arc<ManagementSecurity>,
     management_origins: Arc<HashSet<String>>,
-) -> Router {
+) -> Result<Router> {
     let state = AppState {
         service,
         authenticator,
+        management_security: Arc::clone(&management_security),
     };
-    Router::new()
+    let data = Router::new()
         .route("/live", get(live))
         .route("/ready", get(ready))
         .route("/metrics", get(metrics))
         .route("/v1/conversation-messages/evaluate", post(evaluate))
         .route("/v1/contexts/evaluate", post(evaluate_context))
-        .route("/v1/conversation-messages/simulate", post(simulate))
-        .route(
-            "/v1/conversation-message-decisions/{decision_id}",
-            get(decision),
-        )
-        .route("/v1/security-findings", get(list_findings))
-        .route("/v1/security-findings/{finding_id}", get(finding))
-        .route(
-            "/v1/security-findings/{finding_id}/review",
-            post(review_finding),
-        )
-        .route("/v1/security-feedback", post(create_feedback))
         .route("/v1/admission-trust-bundle", get(admission_trust_bundle))
         .route("/v1/admissions/consume", post(consume_admission))
-        .route(
-            "/v1/policy-releases",
-            post(create_policy_release).get(list_policy_releases),
-        )
-        .route(
-            "/v1/policy-releases/{release_id}/activate",
-            post(activate_policy_release),
-        )
-        .route(
-            "/v1/policy-releases/{release_id}/deactivate",
-            post(deactivate_policy_release),
-        )
-        .route(
-            "/v1/detector-releases",
-            post(create_detector_release).get(list_detector_releases),
-        )
-        .route(
-            "/v1/detector-releases/{release_id}/activate",
-            post(activate_detector_release),
-        )
-        .route(
-            "/v1/detector-releases/{release_id}/deactivate",
-            post(deactivate_detector_release),
-        )
         .layer(DefaultBodyLimit::max(6 << 20))
-        .layer(middleware::from_fn_with_state(
-            management_origins,
-            security_headers,
-        ))
-        .with_state(state)
+        .layer(middleware::from_fn(service_transport));
+    let management = ManagementRouter::<AppState>::new(
+        management::policies(management_origins.as_ref())?,
+        ManagementHttpHooks::default().with_observer(Arc::new(TransportRejectionObserver::new(
+            management_security,
+        ))),
+    )?
+    .bind(management::SIMULATION_EXECUTE, simulate)?
+    .bind(management::DECISION_READ, decision)?
+    .bind(management::FINDING_LIST, list_findings)?
+    .bind(management::FINDING_READ, finding)?
+    .bind(management::FINDING_REVIEW, review_finding)?
+    .bind(management::FEEDBACK_CREATE, create_feedback)?
+    .bind(management::POLICY_CREATE, create_policy_release)?
+    .bind(management::POLICY_LIST, list_policy_releases)?
+    .bind(management::POLICY_ACTIVATE, activate_policy_release)?
+    .bind(management::POLICY_DEACTIVATE, deactivate_policy_release)?
+    .bind(management::DETECTOR_CREATE, create_detector_release)?
+    .bind(management::DETECTOR_LIST, list_detector_releases)?
+    .bind(management::DETECTOR_ACTIVATE, activate_detector_release)?
+    .bind(management::DETECTOR_DEACTIVATE, deactivate_detector_release)?
+    .finish()?;
+    Ok(data.merge(management).with_state(state))
 }
 
 async fn live() -> Json<serde_json::Value> {
@@ -317,14 +374,14 @@ async fn evaluate_context(
 
 async fn simulate(
     State(state): State<AppState>,
+    Extension(policy): Extension<ManagementPolicy>,
     headers: HeaderMap,
     Json(input): Json<SimulateMessageBody>,
 ) -> AppResult<Json<crate::contract::SimulateConversationMessageResponse>> {
-    let principal = authorize_human(&state, &headers, HumanOperation::Simulation).await?;
-    let mut policy = input.policy;
-    policy.tenant_id = principal.tenant_id.clone();
-    let mut detector = input.detector;
-    detector.tenant_id = principal.tenant_id.clone();
+    let principal =
+        authorize_management(&state, &headers, &policy, HumanOperation::Simulation).await?;
+    let policy = input.policy.bind(&principal.tenant_id);
+    let detector = input.detector.bind(&principal.tenant_id);
     let input = SimulateConversationMessageRequest {
         contract_version: input.contract_version,
         scenario_id: input.scenario_id,
@@ -359,10 +416,12 @@ async fn consume_admission(
 
 async fn decision(
     State(state): State<AppState>,
+    Extension(policy): Extension<ManagementPolicy>,
     headers: HeaderMap,
     Path(decision_id): Path<String>,
 ) -> AppResult<Json<crate::contract::ConversationMessageDecision>> {
-    let principal = authorize_human(&state, &headers, HumanOperation::DecisionRead).await?;
+    let principal =
+        authorize_management(&state, &headers, &policy, HumanOperation::DecisionRead).await?;
     let decision = state
         .service
         .decision(&principal.tenant_id, &decision_id)
@@ -378,10 +437,12 @@ async fn decision(
 
 async fn finding(
     State(state): State<AppState>,
+    Extension(policy): Extension<ManagementPolicy>,
     headers: HeaderMap,
     Path(finding_id): Path<String>,
 ) -> AppResult<Json<crate::contract::SecurityFinding>> {
-    let principal = authorize_human(&state, &headers, HumanOperation::FindingRead).await?;
+    let principal =
+        authorize_management(&state, &headers, &policy, HumanOperation::FindingRead).await?;
     let finding = state
         .service
         .finding(&principal.tenant_id, &finding_id)
@@ -403,10 +464,12 @@ struct FindingQuery {
 
 async fn list_findings(
     State(state): State<AppState>,
+    Extension(policy): Extension<ManagementPolicy>,
     headers: HeaderMap,
     Query(query): Query<FindingQuery>,
 ) -> AppResult<Json<crate::store::FindingList>> {
-    let principal = authorize_human(&state, &headers, HumanOperation::FindingRead).await?;
+    let principal =
+        authorize_management(&state, &headers, &policy, HumanOperation::FindingRead).await?;
     Ok(Json(
         state
             .service
@@ -417,12 +480,33 @@ async fn list_findings(
 
 async fn review_finding(
     State(state): State<AppState>,
+    Extension(policy): Extension<ManagementPolicy>,
     headers: HeaderMap,
     Path(finding_id): Path<String>,
     Json(input): Json<ReviewFindingBody>,
 ) -> AppResult<Json<crate::contract::HumanReview>> {
-    let principal = authorize_human(&state, &headers, HumanOperation::FindingReview).await?;
+    let principal =
+        authorize_management(&state, &headers, &policy, HumanOperation::FindingReview).await?;
+    if let Err(error) = require_body_idempotency_match(&headers, &input.idempotency_key) {
+        record_management_rejection(
+            &state,
+            &principal,
+            &policy,
+            &headers,
+            "idempotency_mismatch",
+        )
+        .await;
+        return Err(error);
+    }
     if input.finding_id.trim() != finding_id.trim() {
+        record_management_rejection(
+            &state,
+            &principal,
+            &policy,
+            &headers,
+            "resource_binding_mismatch",
+        )
+        .await;
         return Err(AppError::bad_request(
             "Finding path and request body do not match",
         ));
@@ -447,10 +531,23 @@ async fn review_finding(
 
 async fn create_feedback(
     State(state): State<AppState>,
+    Extension(policy): Extension<ManagementPolicy>,
     headers: HeaderMap,
     Json(input): Json<SecurityFeedbackBody>,
 ) -> AppResult<(StatusCode, Json<crate::contract::SecurityFeedback>)> {
-    let principal = authorize_human(&state, &headers, HumanOperation::FeedbackCreate).await?;
+    let principal =
+        authorize_management(&state, &headers, &policy, HumanOperation::FeedbackCreate).await?;
+    if let Err(error) = require_body_idempotency_match(&headers, &input.idempotency_key) {
+        record_management_rejection(
+            &state,
+            &principal,
+            &policy,
+            &headers,
+            "idempotency_mismatch",
+        )
+        .await;
+        return Err(error);
+    }
     let input = CreateSecurityFeedbackRequest {
         contract_version: input.contract_version,
         idempotency_key: input.idempotency_key,
@@ -470,10 +567,12 @@ async fn create_feedback(
 
 async fn create_policy_release(
     State(state): State<AppState>,
+    Extension(policy): Extension<ManagementPolicy>,
     headers: HeaderMap,
     Json(input): Json<CreatePolicyReleaseBody>,
 ) -> AppResult<(StatusCode, Json<crate::contract::PolicyRelease>)> {
-    let principal = authorize_human(&state, &headers, HumanOperation::PolicyCreate).await?;
+    let principal =
+        authorize_management(&state, &headers, &policy, HumanOperation::PolicyCreate).await?;
     let input = CreatePolicyReleaseRequest {
         policy_id: input.policy_id,
         tenant_id: principal.tenant_id,
@@ -492,9 +591,11 @@ async fn create_policy_release(
 
 async fn list_policy_releases(
     State(state): State<AppState>,
+    Extension(policy): Extension<ManagementPolicy>,
     headers: HeaderMap,
 ) -> AppResult<Json<crate::contract::PolicyReleaseList>> {
-    let principal = authorize_human(&state, &headers, HumanOperation::PolicyRead).await?;
+    let principal =
+        authorize_management(&state, &headers, &policy, HumanOperation::PolicyRead).await?;
     Ok(Json(
         state
             .service
@@ -505,11 +606,13 @@ async fn list_policy_releases(
 
 async fn activate_policy_release(
     State(state): State<AppState>,
+    Extension(policy): Extension<ManagementPolicy>,
     headers: HeaderMap,
     Path(release_id): Path<String>,
     Json(input): Json<ActivateReleaseBody>,
 ) -> AppResult<Json<crate::contract::PolicyRelease>> {
-    let principal = authorize_human(&state, &headers, HumanOperation::PolicyActivate).await?;
+    let principal =
+        authorize_management(&state, &headers, &policy, HumanOperation::PolicyActivate).await?;
     let input = ActivatePolicyReleaseRequest {
         rollout_percentage: input.rollout_percentage,
         actor_id: principal.user_id.clone(),
@@ -535,11 +638,12 @@ async fn activate_policy_release(
 
 async fn deactivate_policy_release(
     State(state): State<AppState>,
+    Extension(policy): Extension<ManagementPolicy>,
     headers: HeaderMap,
     Path(release_id): Path<String>,
-    Json(_input): Json<DeactivateReleaseBody>,
 ) -> AppResult<Json<crate::contract::PolicyRelease>> {
-    let principal = authorize_human(&state, &headers, HumanOperation::PolicyDeactivate).await?;
+    let principal =
+        authorize_management(&state, &headers, &policy, HumanOperation::PolicyDeactivate).await?;
     let input = DeactivatePolicyReleaseRequest {
         actor_id: principal.user_id.clone(),
     };
@@ -558,10 +662,12 @@ async fn deactivate_policy_release(
 
 async fn create_detector_release(
     State(state): State<AppState>,
+    Extension(policy): Extension<ManagementPolicy>,
     headers: HeaderMap,
     Json(input): Json<CreateDetectorReleaseBody>,
 ) -> AppResult<(StatusCode, Json<crate::contract::DetectorRelease>)> {
-    let principal = authorize_human(&state, &headers, HumanOperation::DetectorCreate).await?;
+    let principal =
+        authorize_management(&state, &headers, &policy, HumanOperation::DetectorCreate).await?;
     let input = CreateDetectorReleaseRequest {
         detector_id: input.detector_id,
         tenant_id: principal.tenant_id,
@@ -582,9 +688,11 @@ async fn create_detector_release(
 
 async fn list_detector_releases(
     State(state): State<AppState>,
+    Extension(policy): Extension<ManagementPolicy>,
     headers: HeaderMap,
 ) -> AppResult<Json<crate::contract::DetectorReleaseList>> {
-    let principal = authorize_human(&state, &headers, HumanOperation::DetectorRead).await?;
+    let principal =
+        authorize_management(&state, &headers, &policy, HumanOperation::DetectorRead).await?;
     Ok(Json(
         state
             .service
@@ -595,11 +703,13 @@ async fn list_detector_releases(
 
 async fn activate_detector_release(
     State(state): State<AppState>,
+    Extension(policy): Extension<ManagementPolicy>,
     headers: HeaderMap,
     Path(release_id): Path<String>,
     Json(input): Json<ActivateReleaseBody>,
 ) -> AppResult<Json<crate::contract::DetectorRelease>> {
-    let principal = authorize_human(&state, &headers, HumanOperation::DetectorActivate).await?;
+    let principal =
+        authorize_management(&state, &headers, &policy, HumanOperation::DetectorActivate).await?;
     let input = ActivatePolicyReleaseRequest {
         rollout_percentage: input.rollout_percentage,
         actor_id: principal.user_id.clone(),
@@ -625,11 +735,17 @@ async fn activate_detector_release(
 
 async fn deactivate_detector_release(
     State(state): State<AppState>,
+    Extension(policy): Extension<ManagementPolicy>,
     headers: HeaderMap,
     Path(release_id): Path<String>,
-    Json(_input): Json<DeactivateReleaseBody>,
 ) -> AppResult<Json<crate::contract::DetectorRelease>> {
-    let principal = authorize_human(&state, &headers, HumanOperation::DetectorDeactivate).await?;
+    let principal = authorize_management(
+        &state,
+        &headers,
+        &policy,
+        HumanOperation::DetectorDeactivate,
+    )
+    .await?;
     let input = DeactivatePolicyReleaseRequest {
         actor_id: principal.user_id.clone(),
     };
@@ -646,19 +762,104 @@ async fn deactivate_detector_release(
         })
 }
 
-async fn authorize_human(
+async fn authorize_management(
     state: &AppState,
     headers: &HeaderMap,
+    policy: &ManagementPolicy,
     operation: HumanOperation,
 ) -> AppResult<HumanPrincipal> {
-    if headers.contains_key(COOKIE) {
-        return Err(AppError::unauthorized(
-            "guard.bearer_required",
-            "Bearer authentication is required",
+    let policy = policy.get();
+    let origin_digest = request_origin_digest(headers);
+    let permission = operation.permission();
+    if policy.exact_permission.resource != permission.resource
+        || policy.exact_permission.action != permission.action
+    {
+        return Err(AppError::unavailable(
+            "guard.management_policy_invalid",
+            "Management endpoint policy is unavailable",
         ));
     }
-    let token = bearer_token(headers)?;
-    authorize_human_token(state, token, operation).await
+    let token = management_bearer_token(headers).ok_or_else(|| {
+        AppError::unauthorized("guard.bearer_required", "Bearer authentication is required")
+    })?;
+    let principal = match state.authenticator.authorize_human(token, operation).await {
+        Ok(principal) => principal,
+        Err(error) => {
+            let reason = match &error {
+                AuthorizationError::Invalid => "authentication_invalid",
+                AuthorizationError::Forbidden => "authorization_denied",
+                AuthorizationError::Unavailable => "identity_unavailable",
+            };
+            let _ = state
+                .management_security
+                .record_unattributed_handler_rejection(policy, reason, &origin_digest)
+                .await;
+            return Err(map_authorization_error(error));
+        }
+    };
+    let decision = match state.management_security.allow(&principal, policy).await {
+        Ok(decision) => decision,
+        Err(_) => {
+            let _ = state
+                .management_security
+                .record_handler_rejection(
+                    &principal,
+                    policy,
+                    "rate_limit_unavailable",
+                    &origin_digest,
+                )
+                .await;
+            return Err(AppError::unavailable(
+                "guard.rate_limit_unavailable",
+                "Management rate limiter is unavailable",
+            ));
+        }
+    };
+    if !decision.allowed {
+        let _ = state
+            .management_security
+            .record_handler_rejection(&principal, policy, "rate_limited", &origin_digest)
+            .await;
+        return Err(AppError::rate_limited(
+            decision.retry_after.as_secs().max(1),
+        ));
+    }
+    Ok(principal)
+}
+
+fn request_origin_digest(headers: &HeaderMap) -> String {
+    unique_header(headers, ORIGIN.as_str()).map_or_else(String::new, |origin| {
+        hex::encode(Sha256::digest(origin.as_bytes()))
+    })
+}
+
+async fn record_management_rejection(
+    state: &AppState,
+    principal: &HumanPrincipal,
+    policy: &ManagementPolicy,
+    headers: &HeaderMap,
+    reason: &str,
+) {
+    let _ = state
+        .management_security
+        .record_handler_rejection(
+            principal,
+            policy.get(),
+            reason,
+            &request_origin_digest(headers),
+        )
+        .await;
+}
+
+fn require_body_idempotency_match(headers: &HeaderMap, body_key: &str) -> AppResult<()> {
+    let header_key = unique_header(headers, "idempotency-key")
+        .ok_or_else(|| AppError::bad_request("Idempotency-Key header is required"))?;
+    if header_key != body_key {
+        return Err(AppError::bad_request(
+            "Idempotency-Key header and request body do not match",
+        ));
+    }
+    Ok(())
 }
 
 async fn authorize_human_token(
@@ -728,37 +929,17 @@ fn require_same_tenant(service: &ServicePrincipal, subject: &HumanPrincipal) -> 
     Ok(())
 }
 
-async fn security_headers(
-    State(origins): State<Arc<HashSet<String>>>,
-    request: Request<Body>,
-    next: Next,
-) -> Response {
-    let browser_route = browser_management_route(request.uri().path());
+async fn service_transport(request: Request<Body>, next: Next) -> Response {
     if forbidden_identity_headers(request.headers()) {
         return secure_error(AppError::bad_request(
             "Caller-authored identity headers are forbidden",
         ));
     }
-    let origin = unique_header(request.headers(), ORIGIN.as_str()).map(str::to_owned);
-    if request.headers().get_all(ORIGIN).iter().count() > 1 {
-        return secure_error(AppError::bad_request("Origin header is invalid"));
-    }
-    if origin.is_some() && !browser_route {
+    if request.headers().contains_key(ORIGIN) {
         return secure_error(AppError::forbidden(
             "guard.origin_forbidden",
-            "Browser origin is not allowed for this endpoint",
+            "Browser origin is not allowed for service endpoints",
         ));
-    }
-    if let Some(origin) = origin.as_deref()
-        && !management_origin_allowed(&origins, origin)
-    {
-        return secure_error(AppError::forbidden(
-            "guard.origin_forbidden",
-            "Browser origin is not allowed",
-        ));
-    }
-    if request.method() == Method::OPTIONS {
-        return preflight_response(request.headers(), origin.as_deref());
     }
     let request = match validate_json_body(request).await {
         Ok(request) => request,
@@ -766,16 +947,6 @@ async fn security_headers(
     };
     let mut response = next.run(request).await;
     apply_security_headers(&mut response);
-    if let Some(origin) = origin.as_deref()
-        && let Ok(value) = HeaderValue::from_str(origin)
-    {
-        response
-            .headers_mut()
-            .insert(ACCESS_CONTROL_ALLOW_ORIGIN, value);
-        response
-            .headers_mut()
-            .insert(VARY, HeaderValue::from_static("Origin"));
-    }
     response
 }
 
@@ -825,68 +996,6 @@ fn apply_security_headers(response: &mut Response) {
         "permissions-policy",
         HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
     );
-}
-
-fn preflight_response(headers: &HeaderMap, origin: Option<&str>) -> Response {
-    let Some(origin) = origin else {
-        return secure_error(AppError::bad_request(
-            "Origin header is required for preflight",
-        ));
-    };
-    let requested_method = unique_header(headers, ACCESS_CONTROL_REQUEST_METHOD.as_str());
-    if !matches!(requested_method, Some("GET" | "POST")) {
-        return secure_error(AppError::forbidden(
-            "guard.cors_preflight_forbidden",
-            "Requested method is not allowed",
-        ));
-    }
-    let requested_headers =
-        unique_header(headers, ACCESS_CONTROL_REQUEST_HEADERS.as_str()).unwrap_or_default();
-    if requested_headers
-        .split(',')
-        .map(|value| value.trim().to_ascii_lowercase())
-        .any(|value| !matches!(value.as_str(), "authorization" | "content-type"))
-    {
-        return secure_error(AppError::forbidden(
-            "guard.cors_preflight_forbidden",
-            "Requested headers are not allowed",
-        ));
-    }
-    let mut response = StatusCode::NO_CONTENT.into_response();
-    apply_security_headers(&mut response);
-    if let Ok(value) = HeaderValue::from_str(origin) {
-        response
-            .headers_mut()
-            .insert(ACCESS_CONTROL_ALLOW_ORIGIN, value);
-    }
-    response.headers_mut().insert(
-        ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST"),
-    );
-    response.headers_mut().insert(
-        ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Authorization, Content-Type"),
-    );
-    response
-        .headers_mut()
-        .insert(VARY, HeaderValue::from_static("Origin"));
-    response
-}
-
-fn browser_management_route(path: &str) -> bool {
-    path == "/v1/conversation-messages/simulate"
-        || path.starts_with("/v1/conversation-message-decisions/")
-        || path == "/v1/security-findings"
-        || path.starts_with("/v1/security-findings/")
-        || path == "/v1/security-feedback"
-        || path == "/v1/policy-releases"
-        || path.starts_with("/v1/policy-releases/")
-        || path == "/v1/detector-releases"
-        || path.starts_with("/v1/detector-releases/")
-}
-
-fn management_origin_allowed(origins: &HashSet<String>, origin: &str) -> bool {
-    origins.contains(origin)
 }
 
 fn forbidden_identity_headers(headers: &HeaderMap) -> bool {
@@ -1043,61 +1152,6 @@ mod tests {
         assert!(
             serde_json::from_str::<NoDuplicateJson>(r#"[{"tenant_id":"a","tenant_id":"b"}]"#)
                 .is_err()
-        );
-    }
-
-    #[test]
-    fn browser_origin_is_exact_and_internal_routes_are_not_cors_enabled() {
-        let origins = HashSet::from(["https://console.example.test".to_owned()]);
-        assert!(management_origin_allowed(
-            &origins,
-            "https://console.example.test"
-        ));
-        assert!(!management_origin_allowed(
-            &origins,
-            "https://console.example.test.attacker.invalid"
-        ));
-        assert!(browser_management_route("/v1/policy-releases"));
-        for internal in [
-            "/metrics",
-            "/v1/conversation-messages/evaluate",
-            "/v1/admission-trust-bundle",
-            "/v1/admissions/consume",
-        ] {
-            assert!(
-                !browser_management_route(internal),
-                "internal route {internal} unexpectedly accepted browser CORS"
-            );
-        }
-    }
-
-    #[test]
-    fn preflight_allows_only_exact_management_headers_and_methods() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            ORIGIN,
-            HeaderValue::from_static("https://console.example.test"),
-        );
-        headers.insert(
-            ACCESS_CONTROL_REQUEST_METHOD,
-            HeaderValue::from_static("POST"),
-        );
-        headers.insert(
-            ACCESS_CONTROL_REQUEST_HEADERS,
-            HeaderValue::from_static("Authorization, Content-Type"),
-        );
-        assert_eq!(
-            preflight_response(&headers, Some("https://console.example.test")).status(),
-            StatusCode::NO_CONTENT
-        );
-
-        headers.insert(
-            ACCESS_CONTROL_REQUEST_HEADERS,
-            HeaderValue::from_static("Authorization, X-Tenant-ID"),
-        );
-        assert_eq!(
-            preflight_response(&headers, Some("https://console.example.test")).status(),
-            StatusCode::FORBIDDEN
         );
     }
 }

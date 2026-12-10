@@ -10,21 +10,23 @@ Guard 是 Rust 实现的独立 HTTP 服务。企业业务只能通过版本化 H
 
 - `POST /v1/conversation-messages/evaluate`：幂等评估一条 Conversation 消息。
 - `POST /v1/contexts/evaluate`：使用独立 `context-admission-v1` 合同评估 Tool Result、Web、KB、Repository 或 Attachment 文本；只接受精确 `guard_context:evaluate` Service Grant，不与 Prompt Admission 混用，也不签 Runtime Message Artifact。Source Owner 与失败语义见 [`docs/context-admission.md`](docs/context-admission.md)。
-- `POST /v1/conversation-messages/simulate`：使用调用方提交的未发布 Policy/Detector Definition 只读模拟测试场景；不签 Artifact、不消费 Nonce、不写生产 Decision/Finding/Review/Release/Audit 账本，响应不回显场景正文或身份事实。
-- `GET /v1/conversation-message-decisions/{decision_id}`：回查不含消息原文和 Token 的脱敏判定证据。
-- `GET /v1/security-findings/{finding_id}`：回查阻断、待审或隔离 Finding 的脱敏证据。
-- `GET /v1/security-findings`：按租户列出待复核或已复核 Finding，作为企业管理面的人工复核队列；不返回消息正文。
-- `POST /v1/security-findings/{finding_id}/review`：对 Finding 做一次最终人工批准或拒绝；接口只保存复核结论，不把 AdmissionToken 返回管理端。批准后，原消息以同一 `message_id` 和相同事实精确重试时才签发一次性 Admission。
-- `POST /v1/security-feedback`：记录 `false_positive`、`false_negative` 或 `confirmed_threat`，只接受与原 Decision 身份和消息摘要一致的反馈。
+- `POST /api/guard-management/v1/conversation-messages/simulate`：使用调用方提交的未发布 Policy/Detector Definition 只读模拟测试场景；不接受调用方提交 Tenant，不签 Artifact、不消费 Nonce、不写生产 Decision/Finding/Review/Release/Audit 账本，响应不回显场景正文或身份事实。
+- `GET /api/guard-management/v1/conversation-message-decisions/{decision_id}`：回查不含消息原文和 Token 的脱敏判定证据。
+- `GET /api/guard-management/v1/security-findings/{finding_id}`：回查阻断、待审或隔离 Finding 的脱敏证据。
+- `GET /api/guard-management/v1/security-findings`：按认证主体的 Tenant 列出待复核或已复核 Finding，作为企业管理面的人工复核队列；不返回消息正文。
+- `POST /api/guard-management/v1/security-findings/{finding_id}/review`：对 Finding 做一次最终人工批准或拒绝；接口只保存复核结论，不把 AdmissionToken 返回管理端。批准后，原消息以同一 `message_id` 和相同事实精确重试时才签发一次性 Admission。
+- `POST /api/guard-management/v1/security-feedback`：记录 `false_positive`、`false_negative` 或 `confirmed_threat`，只接受与原 Decision 身份和消息摘要一致的反馈。
 - `GET /v1/admission-trust-bundle`：只向具有 Admission 管理权限的受信部署/控制面发布完整 Ed25519 验签公钥集合；部署系统原子写入只读文件并挂载给 Runtime，Runtime 不联网取钥也不持有 Guard Service Token。
 - `POST /v1/admissions/consume`：使用稳定 `consumption_id` 幂等消费一次性 Admission nonce；相同消费事务可在 Runtime 崩溃后安全重试，不同事务重放、撤销或过期均拒绝。
-- `POST /v1/policy-releases`、`GET /v1/policy-releases`：创建和查询不可变的签名策略发布。
-- `POST /v1/policy-releases/{release_id}/activate|deactivate`：按 1–100% 确定性灰度激活，停用新版本即可回落到仍激活的旧版本。
-- `POST /v1/detector-releases`、`GET /v1/detector-releases`：创建和查询不可变的签名检测器规则包。
-- `POST /v1/detector-releases/{release_id}/activate|deactivate`：灰度发布或回滚检测器规则包。
+- `POST /api/guard-management/v1/policy-releases`、`GET /api/guard-management/v1/policy-releases`：创建和查询不可变的签名策略发布。
+- `POST /api/guard-management/v1/policy-releases/{release_id}/activate|deactivate`：按 1–100% 确定性灰度激活，停用新版本即可回落到仍激活的旧版本。
+- `POST /api/guard-management/v1/detector-releases`、`GET /api/guard-management/v1/detector-releases`：创建和查询不可变的签名检测器规则包。
+- `POST /api/guard-management/v1/detector-releases/{release_id}/activate|deactivate`：灰度发布或回滚检测器规则包。
 - `GET /live`：进程存活检查；`GET /ready`：包含当前 Host Database 探活的就绪检查。
 - `GET /metrics`：带服务凭据抓取的低基数 Prometheus 判定、错误、延迟和检测器版本指标，不包含 tenant/user/message 标签。
 - 服务间调用只接受 `praxis-identity` 签发、最长五分钟、`audience=praxis-llm-guard` 且带精确 Resource/Action Grant 的 Ed25519 Service Principal；不再存在调用方清单、长期静态 Bearer 或可替任意 Tenant 的万能 Token。`evaluate` 的 Grant 按 `desktop|web|mobile|agent|automation|integration|api` 分开，声明错误来源不能复用权限。
+- 管理 API 与服务数据面使用不同路由和传输策略。14 个 Human 路由由 `praxis-protocol v9.5` 的正式 Axum 执行包逐端点校验精确 Origin、Bearer-only、禁止 Cookie/调用方身份 Header、Content-Type/Content-Length、重复 JSON 字段、字段内容类型、查询白名单、`Idempotency-Key` 与安全响应头；`/v1` 服务端点拒绝浏览器 Origin，不获得管理 CORS。
+- 管理请求先解析 Session 和当前 Access Bundle，高风险复核、反馈、策略/检测器创建与启停还必须通过 Identity `/identity/reauthorize` 在线复核同一用户、对象、动作和授权版本。管理限流使用数据库时间和 `tenant + user + endpoint policy` CAS Bucket，数据库异常时 fail closed；传输、鉴权和限流拒绝只记录稳定原因、主体标识、授权版本、策略和 Origin SHA-256，不记录 Cookie、Bearer、幂等键、Prompt、规则表达式或请求体。
 - `evaluate` 同时要求 `X-Praxis-Subject-Token`，Guard 自己向 Identity 解析 Human Session 和 Access Bundle，并要求 Service Principal 与 Human Principal 的 Tenant 完全相同。请求 JSON 不再接收 tenant/user/organization/role/device；这些事实由 Guard 从已验证 Principal 注入。管理 API 只接受 Human Bearer，租户和 Actor 同样不从 Body、Query 或转发 Header 获取。
 - Host Database 只持久化请求指纹、移除 Admission Artifact 后的判定响应、Artifact 摘要、一次性 Nonce 和脱敏证据索引，不持久化可用的 Admission Artifact、原始消息、工具结果、附件正文或最近会话正文。精确幂等重试根据已保存的不可变事实、Nonce 和到期时间确定性重建相同签名 Artifact；数据库泄漏不能直接得到尚未消费的 Bearer Artifact。
 - Contract 只为当前可执行的 `allow` 判定签发短期 Admission Artifact。Artifact 精确绑定 Workspace、Session、Conversation Revision、Message ID、`prompt|steer` 用途、Run ID、完整规范化消息摘要、附件/上下文摘要和企业 Principal 事实。Runtime 只核对自己拥有的运行时事实；Enterprise Adapter 负责从可信 Identity Principal 派生并核对 tenant/organization/user/role/device/source，不能相信 Client 自报值。当前没有正文 sanitizer，因此验签器显式拒绝 `sanitize`，避免把未净化原文送入 Agent。

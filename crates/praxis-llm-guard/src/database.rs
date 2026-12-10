@@ -175,6 +175,7 @@ impl DatabaseConfig {
     }
 }
 
+#[derive(Clone)]
 pub struct HostDatabase {
     pool: AnyPool,
     driver: DatabaseDriver,
@@ -466,6 +467,10 @@ const PORTABLE_SCHEMA: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_guard_detector_tenant ON guard_detector_releases (tenant_id, active, created_at DESC)",
     "CREATE TABLE IF NOT EXISTS guard_audit_events (event_id VARCHAR(200) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL, actor_id VARCHAR(200) NOT NULL, action VARCHAR(200) NOT NULL, resource_type VARCHAR(200) NOT NULL, resource_id VARCHAR(200) NOT NULL, details_json TEXT NOT NULL, occurred_at BIGINT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_guard_audit_tenant_time ON guard_audit_events (tenant_id, occurred_at DESC)",
+    "CREATE TABLE IF NOT EXISTS guard_management_rate_limit_buckets (tenant_id VARCHAR(200) NOT NULL, user_id VARCHAR(200) NOT NULL, endpoint_policy VARCHAR(200) NOT NULL, window_started_at_ms BIGINT NOT NULL, request_count BIGINT NOT NULL, revision BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL, PRIMARY KEY (tenant_id, user_id, endpoint_policy))",
+    "CREATE INDEX IF NOT EXISTS idx_guard_management_rate_limit_updated ON guard_management_rate_limit_buckets (updated_at_ms)",
+    "CREATE TABLE IF NOT EXISTS guard_management_security_events (event_id VARCHAR(200) PRIMARY KEY, event VARCHAR(200) NOT NULL, tenant_id VARCHAR(200) NOT NULL, user_id VARCHAR(200) NOT NULL, authorization_revision VARCHAR(256) NOT NULL, endpoint_policy VARCHAR(200) NOT NULL, method VARCHAR(16) NOT NULL, reason VARCHAR(200) NOT NULL, origin_digest VARCHAR(64) NOT NULL, occurred_at_ms BIGINT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_guard_management_security_tenant_time ON guard_management_security_events (tenant_id, occurred_at_ms DESC)",
 ];
 
 const MYSQL_SCHEMA: &[&str] = &[
@@ -477,6 +482,8 @@ const MYSQL_SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS guard_policy_releases (release_id VARCHAR(200) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL, payload_json LONGTEXT NOT NULL, active BIGINT NOT NULL DEFAULT 0, rollout_percentage BIGINT NOT NULL DEFAULT 0, activated_at BIGINT, created_at BIGINT NOT NULL, INDEX idx_guard_policy_tenant (tenant_id, active, created_at DESC))",
     "CREATE TABLE IF NOT EXISTS guard_detector_releases (release_id VARCHAR(200) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL, payload_json LONGTEXT NOT NULL, active BIGINT NOT NULL DEFAULT 0, rollout_percentage BIGINT NOT NULL DEFAULT 0, activated_at BIGINT, created_at BIGINT NOT NULL, INDEX idx_guard_detector_tenant (tenant_id, active, created_at DESC))",
     "CREATE TABLE IF NOT EXISTS guard_audit_events (event_id VARCHAR(200) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL, actor_id VARCHAR(200) NOT NULL, action VARCHAR(200) NOT NULL, resource_type VARCHAR(200) NOT NULL, resource_id VARCHAR(200) NOT NULL, details_json LONGTEXT NOT NULL, occurred_at BIGINT NOT NULL, INDEX idx_guard_audit_tenant_time (tenant_id, occurred_at DESC))",
+    "CREATE TABLE IF NOT EXISTS guard_management_rate_limit_buckets (tenant_id VARCHAR(200) NOT NULL, user_id VARCHAR(200) NOT NULL, endpoint_policy VARCHAR(200) NOT NULL, window_started_at_ms BIGINT NOT NULL, request_count BIGINT NOT NULL, revision BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL, PRIMARY KEY (tenant_id, user_id, endpoint_policy), INDEX idx_guard_management_rate_limit_updated (updated_at_ms))",
+    "CREATE TABLE IF NOT EXISTS guard_management_security_events (event_id VARCHAR(200) PRIMARY KEY, event VARCHAR(200) NOT NULL, tenant_id VARCHAR(200) NOT NULL, user_id VARCHAR(200) NOT NULL, authorization_revision VARCHAR(256) NOT NULL, endpoint_policy VARCHAR(200) NOT NULL, method VARCHAR(16) NOT NULL, reason VARCHAR(200) NOT NULL, origin_digest VARCHAR(64) NOT NULL, occurred_at_ms BIGINT NOT NULL, INDEX idx_guard_management_security_tenant_time (tenant_id, occurred_at_ms DESC))",
 ];
 
 #[cfg(test)]

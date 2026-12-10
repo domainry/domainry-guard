@@ -8,6 +8,7 @@ pub struct AppError {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
+    retry_after_seconds: Option<u64>,
 }
 
 impl AppError {
@@ -51,6 +52,15 @@ impl AppError {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, code, message)
     }
 
+    pub fn rate_limited(retry_after_seconds: u64) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "guard.rate_limited",
+            message: "Management request rate limit exceeded".to_owned(),
+            retry_after_seconds: Some(retry_after_seconds.max(1)),
+        }
+    }
+
     pub fn internal(_error: impl std::fmt::Display) -> Self {
         eprintln!("Praxis LLM Guard internal operation failed");
         Self::new(
@@ -65,13 +75,15 @@ impl AppError {
             status,
             code,
             message: message.into(),
+            retry_after_seconds: None,
         }
     }
 }
 
 impl IntoResponse for AppError {
     fn into_response(self) -> axum::response::Response {
-        (
+        let retry_after_seconds = self.retry_after_seconds;
+        let mut response = (
             self.status,
             Json(ErrorResponse {
                 code: self.code.to_owned(),
@@ -80,7 +92,13 @@ impl IntoResponse for AppError {
                 params: HashMap::new(),
             }),
         )
-            .into_response()
+            .into_response();
+        if let Some(seconds) = retry_after_seconds
+            && let Ok(value) = seconds.to_string().parse()
+        {
+            response.headers_mut().insert("retry-after", value);
+        }
+        response
     }
 }
 

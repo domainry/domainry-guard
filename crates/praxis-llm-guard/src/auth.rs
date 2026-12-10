@@ -38,7 +38,7 @@ pub enum HumanOperation {
 }
 
 impl HumanOperation {
-    fn permission(self) -> Permission {
+    pub(crate) const fn permission(self) -> Permission {
         match self {
             Self::MessageSubmit => Permission::new("guard_message", "submit"),
             Self::Simulation => Permission::new("guard_simulation", "execute"),
@@ -55,6 +55,20 @@ impl HumanOperation {
             Self::DetectorActivate => Permission::new("guard_detector_release", "activate"),
             Self::DetectorDeactivate => Permission::new("guard_detector_release", "deactivate"),
         }
+    }
+
+    const fn requires_reauthorization(self) -> bool {
+        matches!(
+            self,
+            Self::FindingReview
+                | Self::FeedbackCreate
+                | Self::PolicyCreate
+                | Self::PolicyActivate
+                | Self::PolicyDeactivate
+                | Self::DetectorCreate
+                | Self::DetectorActivate
+                | Self::DetectorDeactivate
+        )
     }
 }
 
@@ -128,9 +142,16 @@ impl Authenticator {
         bearer_token: &str,
         operation: HumanOperation,
     ) -> std::result::Result<HumanPrincipal, AuthorizationError> {
-        self.identity
+        let principal = self
+            .identity
             .authorize(bearer_token, operation.permission())
-            .await
+            .await?;
+        if operation.requires_reauthorization() {
+            self.identity
+                .reauthorize(bearer_token, operation.permission(), &principal)
+                .await?;
+        }
+        Ok(principal)
     }
 
     pub fn authorize_service(
@@ -212,6 +233,42 @@ impl IdentityClient {
             organization_id: bundle.subject.org_id,
             authorization_revision: bundle.authorization_revision,
         })
+    }
+
+    async fn reauthorize(
+        &self,
+        bearer_token: &str,
+        permission: Permission,
+        principal: &HumanPrincipal,
+    ) -> std::result::Result<(), AuthorizationError> {
+        let request = serde_json::json!({
+            "access": {
+                "object_key": permission.resource,
+                "action": permission.action,
+            },
+            "facts": {},
+        });
+        let decision: ReauthorizationDecision = self
+            .request_json(
+                reqwest::Method::POST,
+                "identity/reauthorize",
+                bearer_token,
+                Some(request),
+            )
+            .await?;
+        if decision.user_id != principal.user_id
+            || decision.object_key != permission.resource
+            || decision.action != permission.action
+            || !decision.field_key.is_empty()
+            || !decision.record_id.is_empty()
+            || decision.authorization_revision != principal.authorization_revision
+        {
+            return Err(AuthorizationError::Unavailable);
+        }
+        if !decision.allowed {
+            return Err(AuthorizationError::Forbidden);
+        }
+        Ok(())
     }
 
     async fn request_json<T: for<'de> Deserialize<'de>>(
@@ -405,9 +462,28 @@ impl ServiceTokenVerifier {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Permission {
-    resource: &'static str,
-    action: &'static str,
+pub(crate) struct Permission {
+    pub(crate) resource: &'static str,
+    pub(crate) action: &'static str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReauthorizationDecision {
+    user_id: String,
+    #[serde(default)]
+    object_key: String,
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    field_key: String,
+    #[serde(default)]
+    record_id: String,
+    allowed: bool,
+    #[serde(default)]
+    authorization_revision: String,
+    #[serde(rename = "reason")]
+    _reason: serde_json::Value,
 }
 
 impl Permission {

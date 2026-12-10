@@ -5,6 +5,8 @@ mod contract;
 mod database;
 mod detector;
 mod error;
+mod management;
+mod management_security;
 mod permission_catalog;
 mod risk_backend;
 mod secure_file;
@@ -46,14 +48,18 @@ pub async fn run() -> Result<()> {
         &config.data_dir.join("admission-public-keys"),
     )?;
     let database = database::HostDatabase::open(config.database).await?;
+    let management_security = Arc::new(management_security::ManagementSecurity::new(
+        database.clone(),
+    ));
     let store = store::Store::new(database);
     let risk_backends = risk_backend::RiskBackends::load(config.risk_backends_file.as_deref())?;
     let service = Arc::new(service::Service::new(store, signer, risk_backends));
     let app = api::router(
         service,
         Arc::new(authenticator),
+        management_security,
         Arc::new(config.management_origins),
-    );
+    )?;
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .context("bind Praxis LLM Guard HTTP listener")?;
